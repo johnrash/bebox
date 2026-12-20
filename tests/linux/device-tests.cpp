@@ -23,6 +23,7 @@
 #include "core/isa/Fdc82077.h"
 #include "core/isa/JoystickAdc.h"
 #include "core/isa/Kbc8042.h"
+#include "core/isa/Pic8259.h"
 #include "core/isa/Ne2000.h"
 #include "core/isa/Rtc146818.h"
 #include "core/isa/Uart16550.h"
@@ -1328,6 +1329,32 @@ TestScsiDiskGeometry()
 		"SCSI disk: no flexible disk page");
 }
 
+// The 8259's poll command as NetBSD/powerpc uses it (OCW3 0x0c, then a
+// read): the highest request with bit 7 set, or level 7 without it when
+// nothing is pending. NetBSD polls again after each interrupt until it
+// reads 7; reading 0 (IRQ 0 to it) kept it polling forever and the
+// keyboard stayed dead at the installer.
+void
+TestPicPoll()
+{
+	Pic8259 pic("test");
+	pic.Write(0, 0x11);			// ICW1: cascade, ICW4
+	pic.Write(1, 0x08);			// ICW2: vectors 8-15
+	pic.Write(1, 0x04);			// ICW3
+	pic.Write(1, 0x01);			// ICW4: 8086 mode
+	pic.Write(1, 0xa5);			// IRQ 1 open (NetBSD's mask)
+	pic.Write(0, 0x0c);
+	Check(pic.Read(0) == 0x07, "8259 poll: nothing pending reads level 7");
+	pic.SetLine(1, true);
+	pic.Write(0, 0x0c);
+	u8 polled = pic.Read(0);
+	pic.Write(0, 0xe1);			// rotate on specific EOI, IRQ 1
+	pic.SetLine(1, false);
+	pic.Write(0, 0x0c);
+	Check(polled == 0x81 && pic.Read(0) == 0x07 && pic.Isr() == 0,
+		"8259 poll: IRQ 1 once, then level 7");
+}
+
 void
 TestLogConfigure()
 {
@@ -1453,6 +1480,7 @@ main()
 	TestFloppy();
 	TestScsiSelectionTimeout();
 	TestScsiDiskGeometry();
+	TestPicPoll();
 	TestLogConfigure();
 	printf("%d failures\n", sFailures);
 	return sFailures == 0 ? 0 : 1;

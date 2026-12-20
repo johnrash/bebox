@@ -175,9 +175,13 @@ Pic8259::Read(int a0)
 {
 	if (fPoll) {
 		fPoll = false;
+		// With no request the priority resolver reads as IR7, the
+		// spurious level, with the interrupt bit clear (as QEMU's 8259).
+		// NetBSD/powerpc polls again after each interrupt until it reads
+		// 7: a 0 is IRQ 0 to it, and it kept polling forever.
 		int line = _HighestRequest();
 		if (line < 0)
-			return 0;
+			return 0x07;
 		Acknowledge();
 		return 0x80 | line;
 	}
