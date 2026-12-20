@@ -1302,6 +1302,32 @@ TestVgaTextRows()
 		"VGA text: 80 cells a row (CR13 = 40), the line shown once");
 }
 
+// A disk reports its geometry in MODE SENSE pages 3 and 4. NetBSD's boot
+// program and sd driver ask for page 4 (with and without block
+// descriptors), and got "illegal request" (ASC 0x24) four times a boot.
+void
+TestScsiDiskGeometry()
+{
+	ScsiDisk disk(std::unique_ptr<DiskImage>(new MemoryFloppy(8 << 20)),
+		"BeBox", "Disk");
+	RunScsi(disk, { 0x00, 0, 0, 0, 0, 0 });		// the unit attention
+	std::vector<u8> data;
+	u8 status = RunScsi(disk, { 0x1a, 0x08, 0x04, 0, 28, 0 }, &data);
+	Check(status == kScsiStatusGood && data.size() == 28 && data[3] == 0
+		&& data[4] == 0x04 && data[5] == 0x16
+		&& ((data[6] << 16) | (data[7] << 8) | data[8]) == 8
+		&& data[9] == 64,
+		"SCSI disk: rigid geometry page, 8 cylinders of 64 heads");
+	status = RunScsi(disk, { 0x1a, 0x00, 0x03, 0, 36, 0 }, &data);
+	Check(status == kScsiStatusGood && data.size() == 36 && data[3] == 8
+		&& data[12] == 0x03 && data[22] == 0 && data[23] == 32
+		&& data[24] == 0x02 && data[25] == 0x00,
+		"SCSI disk: format device page, 32 sectors of 512 bytes");
+	status = RunScsi(disk, { 0x1a, 0x08, 0x05, 0, 36, 0 }, &data);
+	Check(status == kScsiStatusCheckCondition && ScsiSense(disk) == 0x524,
+		"SCSI disk: no flexible disk page");
+}
+
 void
 TestLogConfigure()
 {
@@ -1426,6 +1452,7 @@ main()
 	TestDiskWriteErrors();
 	TestFloppy();
 	TestScsiSelectionTimeout();
+	TestScsiDiskGeometry();
 	TestLogConfigure();
 	printf("%d failures\n", sFailures);
 	return sFailures == 0 ? 0 : 1;

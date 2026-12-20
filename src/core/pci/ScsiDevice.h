@@ -92,6 +92,7 @@ protected:
 									const std::vector<u8>& data);
 	virtual	void				Inquiry(std::vector<u8>& data);
 	virtual	u64					BlockCount();
+	virtual	bool				ModeSense(u8 page, std::vector<u8>& data);
 	virtual	u32					BlockSize() { return 512; }
 
 private:

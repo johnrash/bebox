@@ -244,6 +244,33 @@ ScsiDisk::BlockCount()
 }
 
 
+// The geometry pages a disk reports (NetBSD's sd reads page 4, then 3 for
+// the sectors a track, and fabricates a geometry if they fail): 64 heads
+// and 32 sectors a track, as NetBSD fabricates, over the whole image.
+bool
+ScsiDisk::ModeSense(u8 page, std::vector<u8>& data)
+{
+	const u32 kHeads = 64;
+	const u32 kSectors = 32;
+	u64 cylinders = std::max<u64>(1, BlockCount() / (kHeads * kSectors));
+	if (cylinders > 0xffffff)
+		cylinders = 0xffffff;
+	switch (page) {
+		case 0x03:	// format device
+			data.insert(data.end(), { 0x03, 0x16, 0, (u8)kHeads, 0, 0, 0, 0,
+				0, 0, 0, (u8)kSectors, 0x02, 0x00, 0, 1, 0, 0, 0, 0, 0x40, 0,
+				0, 0 });
+			return true;
+		case 0x04:	// rigid disk geometry
+			data.insert(data.end(), { 0x04, 0x16, (u8)(cylinders >> 16),
+				(u8)(cylinders >> 8), (u8)cylinders, (u8)kHeads, 0, 0, 0, 0,
+				0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x15, 0x18, 0, 0 });
+			return true;
+	}
+	return ScsiDevice::ModeSense(page, data);
+}
+
+
 void
 ScsiDisk::Inquiry(std::vector<u8>& data)
 {
