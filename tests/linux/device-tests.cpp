@@ -4,8 +4,9 @@
  * GD5434's cursor, the NE2000, the SCSI CD-ROM's disc changes, the
  * boot ROM's debug output key, the MPC105's memory banks, the threaded
  * mode's choice of one host thread or two, timers destroyed while armed,
- * disk image write errors, the log's settings and frames that only pass
- * on what changed.
+ * disk image write errors, the log's settings, frames that only pass
+ * on what changed, the floppy controller (short images, the drive the
+ * DOR selects, the end of the reset polling) and ISA DMA across 64 KB.
  * Copyright 2026, the BeBox emulator authors. MIT License.
  */
 #include "core/board/BootItems.h"
@@ -18,6 +19,8 @@
 #include "core/bus/PhysBus.h"
 #include "core/host/NetworkBackend.h"
 #include "core/host/VideoSink.h"
+#include "core/isa/Dma8237.h"
+#include "core/isa/Fdc82077.h"
 #include "core/isa/JoystickAdc.h"
 #include "core/isa/Kbc8042.h"
 #include "core/isa/Ne2000.h"
@@ -998,6 +1001,174 @@ TestDiskWriteErrors()
 }
 
 
+// A floppy image in memory (shorter than the disk it stands for).
+class MemoryFloppy : public DiskImage {
+public:
+	MemoryFloppy(size_t size) : data(size)
+	{
+		for (size_t i = 0; i < size; i++)
+			data[i] = (u8)(i / 512 + 1);
+	}
+	virtual u64 Size() const { return data.size(); }
+	virtual bool IsReadOnly() const { return false; }
+	virtual bool Read(u64 offset, void* buffer, size_t length)
+	{
+		u8* out = (u8*)buffer;
+		for (size_t i = 0; i < length; i++)
+			out[i] = offset + i < data.size() ? data[offset + i] : 0;
+		return true;
+	}
+	virtual bool Write(u64 offset, const void* buffer, size_t length)
+	{
+		if (offset + length > data.size())
+			data.resize(offset + length);
+		memcpy(data.data() + offset, buffer, length);
+		return true;
+	}
+	virtual std::string Path() const { return "/memory.img"; }
+	virtual const char* Format() const { return "raw"; }
+
+	std::vector<u8> data;
+};
+
+
+// ISA DMA channel 2 into a 256 KB memory.
+struct FloppyRig {
+	FloppyRig()
+		:
+		memory(0x40000, 0xee),
+		fdc(scheduler, 1000000, dma)
+	{
+		dma.SetMemoryAccess(
+			[this](u32 address, void* buffer, u32 length) {
+				memcpy(buffer, &memory[address % memory.size()], length);
+			},
+			[this](u32 address, const void* buffer, u32 length) {
+				memcpy(&memory[address % memory.size()], buffer, length);
+			});
+		fdc.SetIrqCallback([this](bool level) { irq = level; });
+	}
+
+	void Run(u64 us)
+	{
+		now += us;
+		scheduler.SetNow(now);
+		scheduler.RunDue(now);
+	}
+
+	void Out(u8 value)
+	{
+		fdc.IoWrite8(0x3f5, value);
+	}
+
+	std::vector<u8> Command(std::initializer_list<u8> bytes, bool wait)
+	{
+		for (u8 b : bytes)
+			Out(b);
+		for (int i = 0; wait && i < 300; i++)		// 300 ms
+			Run(1000);
+		std::vector<u8> result;
+		while ((fdc.IoRead8(0x3f4) & 0xc0) == 0xc0)
+			result.push_back(fdc.IoRead8(0x3f5));
+		return result;
+	}
+
+	// DMA channel 2 to memory at 'address' for 'length' bytes.
+	void SetupDma(u32 address, u32 length)
+	{
+		dma.IoWrite8(0x0a, 0x06);			// mask channel 2
+		dma.IoWrite8(0x0b, 0x46);			// single, write to memory
+		dma.IoWrite8(0x0c, 0);
+		dma.IoWrite8(0x04, address & 0xff);
+		dma.IoWrite8(0x04, (address >> 8) & 0xff);
+		dma.IoWrite8(0x81, (address >> 16) & 0xff);
+		dma.IoWrite8(0x05, (length - 1) & 0xff);
+		dma.IoWrite8(0x05, ((length - 1) >> 8) & 0xff);
+		dma.IoWrite8(0x0a, 0x02);			// unmask
+	}
+
+	Scheduler scheduler;
+	u64 now = 0;
+	std::vector<u8> memory;
+	Dma8237 dma;
+	Fdc82077 fdc;
+	bool irq = false;
+};
+
+
+void
+TestFloppy()
+{
+	// NetBSD/bebox's boot.fs: 134656 bytes, a 1.44 MB disk
+	{
+		FloppyRig rig;
+		std::string error;
+		Check(rig.fdc.InsertDisk(1,
+				std::unique_ptr<DiskImage>(new MemoryFloppy(134656)), false,
+				error), "floppy: a short image is taken");
+		Check(!rig.fdc.InsertDisk(0,
+				std::unique_ptr<DiskImage>(new MemoryFloppy(1000)), false,
+				error), "floppy: not a whole number of sectors");
+		Check(!rig.fdc.InsertDisk(0,
+				std::unique_ptr<DiskImage>(new MemoryFloppy(3000000)), false,
+				error), "floppy: larger than 2.88 MB");
+	}
+
+	// the boot ROM's way: DOR 0x2d (drive 1, motor B) and commands to
+	// unit 1; NetBSD's boot program: the same DOR, reads from unit 0
+	FloppyRig rig;
+	std::string error;
+	MemoryFloppy* image = new MemoryFloppy(134656);
+	rig.fdc.InsertDisk(1, std::unique_ptr<DiskImage>(image), false, error);
+	rig.fdc.IoWrite8(0x3f2, 0x00);
+	rig.fdc.IoWrite8(0x3f2, 0x2d);
+	rig.Run(2000);
+	Check(rig.irq, "floppy: the reset interrupts");
+	// no sense interrupts after the reset: the recalibrate's own status
+	std::vector<u8> sense;
+	rig.Command({ 0x07, 0x01 }, true);
+	sense = rig.Command({ 0x08 }, false);
+	Check(sense.size() == 2 && sense[0] == 0x21 && sense[1] == 0,
+		"floppy: a seek interrupt ends the reset polling");
+	rig.Command({ 0x0f, 0x00, 0x02 }, true);	// seek unit 0, cylinder 2
+	sense = rig.Command({ 0x08 }, false);
+	Check(sense.size() == 2 && sense[0] == 0x20 && sense[1] == 2,
+		"floppy: seek of unit 0 with drive 1 selected");
+	rig.fdc.IoWrite8(0x3f7, 0);					// 500 kbit/s
+	// cylinder 2, head 1, sector 3 of unit 0 (the DOR's drive 1)
+	rig.SetupDma(0x1000, 512);
+	std::vector<u8> result = rig.Command({ 0xe6, 0x04, 2, 1, 3, 2, 18, 0x1b,
+		0xff }, true);
+	u32 lba = (2 * 2 + 1) * 18 + 3 - 1;
+	Check(result.size() == 7 && (result[0] & 0xc0) == 0
+		&& rig.memory[0x1000] == (u8)(lba + 1)
+		&& rig.memory[0x11ff] == (u8)(lba + 1),
+		"floppy: unit 0 reads the drive the DOR selects");
+	// the ROM: a whole cylinder (18 KB) from 0xec20, across 64 KB
+	rig.Command({ 0x0f, 0x01, 0x00 }, true);
+	rig.Command({ 0x08 }, false);
+	rig.SetupDma(0xec20, 36 * 512);
+	result = rig.Command({ 0xe6, 0x01, 0, 0, 1, 2, 18, 0x1b, 0xff }, true);
+	u32 crossing = 0x10000 - 0xec20;		// at offset 0x13e0 of sector 9
+	Check(result.size() == 7 && rig.memory[0x10000] == (u8)(crossing / 512 + 1)
+		&& rig.memory[0x13420 - 1] == 36 && rig.memory[0x0000] == 0xee,
+		"floppy: DMA across a 64 KB boundary goes on into the next page");
+	// past the end of the short image: zeros
+	rig.SetupDma(0x2000, 512);
+	result = rig.Command({ 0xe6, 0x01, 79, 1, 18, 2, 18, 0x1b, 0xff }, true);
+	Check(result.size() == 7 && (result[0] & 0xc0) == 0
+		&& rig.memory[0x2000] == 0 && rig.memory[0x21ff] == 0,
+		"floppy: sectors past a short image read as zeros");
+	// drive 0 selected in the DOR: no disk there
+	rig.fdc.IoWrite8(0x3f2, 0x1c);
+	rig.SetupDma(0x3000, 512);
+	result = rig.Command({ 0xe6, 0x01, 0, 0, 1, 2, 18, 0x1b, 0xff }, true);
+	Check(result.size() == 7 && (result[0] & 0xc0) == 0x40
+		&& rig.memory[0x3000] == 0xee,
+		"floppy: drive 0 selected, no disk read");
+}
+
+
 // "CATEGORY=LEVEL" settings (the app's and bebox-headless' --log).
 void
 TestLogConfigure()
@@ -1120,6 +1291,7 @@ main()
 	TestThreadGovernor();
 	TestTimerDestroyed();
 	TestDiskWriteErrors();
+	TestFloppy();
 	TestLogConfigure();
 	printf("%d failures\n", sFailures);
 	return sFailures == 0 ? 0 : 1;

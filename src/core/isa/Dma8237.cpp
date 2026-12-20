@@ -105,7 +105,25 @@ Dma8237::Transfer(int channel, void* buffer, u32 length, bool& terminalCount)
 		else if (type == 2 && fRead)
 			fRead(address, data + moved, unit);
 		moved += unit;
-		ch.address += decrement ? -step : step;
+		// The address counts on into the page registers: a transfer may
+		// cross a 64 KB boundary (128 KB for word transfers). The BeBox
+		// boot ROM reads a floppy cylinder (18 KB) at a time into any
+		// buffer, from 0x8000ec20 to 0x80013420 when it loads a kernel.
+		if (word) {
+			u32 words = ((u32)ch.highPage << 23)
+				| ((u32)(ch.page >> 1) << 16) | ch.address;
+			words += decrement ? -1u : 1u;
+			ch.address = (u16)words;
+			ch.page = (u8)((ch.page & 1) | (((words >> 16) & 0x7f) << 1));
+			ch.highPage = (u8)(words >> 23);
+		} else {
+			u32 bytes = ((u32)ch.highPage << 24) | ((u32)ch.page << 16)
+				| ch.address;
+			bytes += decrement ? -(u32)step : (u32)step;
+			ch.address = (u16)bytes;
+			ch.page = (u8)(bytes >> 16);
+			ch.highPage = (u8)(bytes >> 24);
+		}
 		bool done = ch.count < step;
 		ch.count -= step;
 		if (done) {

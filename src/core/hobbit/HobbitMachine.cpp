@@ -221,6 +221,7 @@ HobbitMachine::Init(std::string& error)
 
 	fFloppy.reset(new Fdc82077(fScheduler, fTicksPerSecond, *fBoard));
 	fFloppy->SetResetPolling(false);
+	fFloppy->SetDriveSelectFromDor(false);
 	fIo->Map(0x3f2, 4, fFloppy.get());
 	fIo->Map(0x3f7, 1, fFloppy.get());
 	fFloppy->SetIrqCallback([this](bool level) {
