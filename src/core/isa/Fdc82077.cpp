@@ -72,6 +72,7 @@ Fdc82077::_ResetController(bool fromDor)
 	for (int i = 0; i < 4; i++) {
 		fSeekPending[i] = false;
 		fSeekStatus[i] = 0;
+		fPcn[i] = 0;
 	}
 	fResetSenses = 0;
 	_SetIrq(false);
@@ -108,8 +109,19 @@ Fdc82077::InsertDisk(int drive, std::unique_ptr<DiskImage> image,
 		case 2949120: d.cylinders = 80; d.heads = 2; d.sectors = 36; break;
 		case 368640: d.cylinders = 40; d.heads = 2; d.sectors = 9; break;
 		default:
-			error = "unsupported floppy image size";
-			return false;
+			// Images cut short after their last used sector, such as
+			// NetBSD/bebox's boot.fs (its boot program on a DR8 file
+			// system, a few hundred KB): a 1.44 MB disk (2.88 MB if
+			// larger), the missing sectors read as zeros and writes
+			// to them extend the image.
+			if (size == 0 || size > 2949120 || size % kSectorSize != 0) {
+				error = "unsupported floppy image size";
+				return false;
+			}
+			d.cylinders = 80;
+			d.heads = 2;
+			d.sectors = size <= 1474560 ? 18 : 36;
+			break;
 	}
 	d.writeProtected = writeProtected || image->IsReadOnly();
 	d.image = std::move(image);
@@ -209,8 +221,8 @@ Fdc82077::IoRead8(u32 port)
 			return 0xff;
 		case 0x3f7:
 		{
-			int drive = fDor & 1;
-			return fDrives[drive].diskChanged ? 0x80 : 0x00;
+			return (fDorSelects ? _DriveFor(0) : fDrives[fDor & 1]).diskChanged
+				? 0x80 : 0x00;
 		}
 	}
 	return 0xff;
@@ -272,8 +284,13 @@ void
 Fdc82077::_StartCommand()
 {
 	u8 command = fCommand[0];
-	int drive = fCommand.size() > 1 ? fCommand[1] & 1 : 0;
-	Drive& d = fDrives[drive];
+	// The command's drive bits (DS0-1) pick the present cylinder number
+	// and are echoed in the status; the drive that steps, reads and
+	// writes is the one the DOR selects (see SetDriveSelectFromDor()).
+	// NetBSD/bebox's boot program selects drive 1 in the DOR but sends
+	// unit 0 in its seeks and reads.
+	int drive = fCommand.size() > 1 ? fCommand[1] & 3 : 0;
+	Drive& d = _DriveFor(drive);
 	BB_LOG(kLogFloppy, kLogDebug, "command %02x (%zu bytes)", command,
 		fCommand.size());
 
@@ -306,6 +323,7 @@ Fdc82077::_StartCommand()
 				: d.cylinder - target;
 			bool stepped = distance > 0;
 			d.cylinder = target;
+			fPcn[drive] = target;
 			if (d.image != nullptr && stepped)
 				d.diskChanged = false;
 			fPhase = kExecution;
@@ -313,6 +331,11 @@ Fdc82077::_StartCommand()
 			fTimerAction = [this, drive, target]() {
 				fSeekStatus[drive] = kSt0SeekEnd | drive;
 				fSeekPending[drive] = true;
+				// A new interrupt ends the reporting of the reset's
+				// polling: drivers that skip the four sense interrupts
+				// after a reset (NetBSD/bebox's boot program) get the
+				// seek's status from the next one.
+				fResetSenses = 0;
 				fPhase = kCommand;
 				(void)target;
 				_SetIrq(true);
@@ -327,16 +350,14 @@ Fdc82077::_StartCommand()
 			if (fResetSenses > 0) {
 				int polled = 4 - fResetSenses;
 				fResetSenses--;
-				_Result({ (u8)(0xc0 | polled),
-					(u8)fDrives[polled & 1].cylinder }, false);
+				_Result({ (u8)(0xc0 | polled), (u8)fPcn[polled] }, false);
 				return;
 			}
 			for (int i = 0; i < 4; i++) {
 				if (!fSeekPending[i])
 					continue;
 				fSeekPending[i] = false;
-				_Result({ fSeekStatus[i], (u8)fDrives[i & 1].cylinder },
-					false);
+				_Result({ fSeekStatus[i], (u8)fPcn[i] }, false);
 				_SetIrq(false);
 				return;
 			}
@@ -359,7 +380,7 @@ Fdc82077::_StartCommand()
 			fPhase = kExecution;
 			fTimerAction = [this, drive, head]() {
 				_Result({ (u8)((head << 2) | drive), 0, 0,
-					(u8)fDrives[drive].cylinder, (u8)head, 1, 2 }, true);
+					(u8)_DriveFor(drive).cylinder, (u8)head, 1, 2 }, true);
 			};
 			fTimer->ArmIn(_Ms(2));
 			return;
@@ -369,6 +390,7 @@ Fdc82077::_StartCommand()
 		case 0x0d:
 		{
 			fXferDrive = drive;
+			fXferUnit = fDorSelects ? fDor & 3 : drive & 1;
 			fXferHead = (fCommand[1] >> 2) & 1;
 			fXferMultiTrack = (command & 0x80) != 0;
 			fXferWrite = (command & 0x1f) == 0x05 || (command & 0x1f) == 0x09;
@@ -407,14 +429,14 @@ Fdc82077::_StartCommand()
 				return;
 			}
 			if (fActivity)
-				fActivity(drive, true);
+				fActivity(fXferUnit, true);
 			fTimerAction = [this]() { _ExecuteTransfer(); };
 			fTimer->ArmIn(_Ms(2));
 			return;
 		}
 
 		case 0x0e:		// dumpreg
-			_Result({ (u8)fDrives[0].cylinder, (u8)fDrives[1].cylinder, 0, 0,
+			_Result({ (u8)fPcn[0], (u8)fPcn[1], (u8)fPcn[2], (u8)fPcn[3],
 				fSpecify[0], fSpecify[1], 0, fPerpendicular,
 				(u8)((fLocked ? 0x80 : 0) | fConfigure), fPrecomp }, false);
 			return;
@@ -448,7 +470,7 @@ Fdc82077::_StartCommand()
 void
 Fdc82077::_ExecuteTransfer()
 {
-	Drive& d = fDrives[fXferDrive];
+	Drive& d = fXferUnit < 2 ? fDrives[fXferUnit] : fNoDrive;
 	u8 st0 = (u8)((fXferHead << 2) | fXferDrive);
 
 	if (fXferFormat) {
@@ -572,7 +594,7 @@ void
 Fdc82077::_FinishTransfer(u8 st0, u8 st1, u8 st2)
 {
 	if (fActivity)
-		fActivity(fXferDrive, fDrives[fXferDrive].motor);
+		fActivity(fXferUnit, fXferUnit < 2 && fDrives[fXferUnit].motor);
 	u8 n = fCommand.size() > 5 ? fCommand[5] : 2;
 	_Result({ st0, st1, st2, (u8)fXferCylinder, (u8)fXferHead,
 		(u8)fXferSector, n }, true);

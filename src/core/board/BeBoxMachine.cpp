@@ -249,7 +249,7 @@ BeBoxMachine::Init(std::string& error)
 	if (!fConfig.floppyImage.empty()) {
 		std::unique_ptr<DiskImage> image = DiskImage::Open(
 			fConfig.floppyImage, fConfig.floppyWriteProtected, error);
-		if (!image || !fFloppy->InsertDisk(0, std::move(image),
+		if (!image || !fFloppy->InsertDisk(FloppyUnit(), std::move(image),
 				fConfig.floppyWriteProtected, error))
 			return false;
 	}

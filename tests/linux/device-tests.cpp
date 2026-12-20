@@ -4,8 +4,9 @@
  * GD5434's cursor, the NE2000, the SCSI CD-ROM's disc changes, the
  * boot ROM's debug output key, the MPC105's memory banks, the threaded
  * mode's choice of one host thread or two, timers destroyed while armed,
- * disk image write errors, the log's settings and frames that only pass
- * on what changed.
+ * disk image write errors, the log's settings, frames that only pass
+ * on what changed, the floppy controller (short images, the drive the
+ * DOR selects, the end of the reset polling) and ISA DMA across 64 KB.
  * Copyright 2026, the BeBox emulator authors. MIT License.
  */
 #include "core/board/BootItems.h"
@@ -18,11 +19,15 @@
 #include "core/bus/PhysBus.h"
 #include "core/host/NetworkBackend.h"
 #include "core/host/VideoSink.h"
+#include "core/isa/Dma8237.h"
+#include "core/isa/Fdc82077.h"
 #include "core/isa/JoystickAdc.h"
 #include "core/isa/Kbc8042.h"
+#include "core/isa/Pic8259.h"
 #include "core/isa/Ne2000.h"
 #include "core/isa/Rtc146818.h"
 #include "core/isa/Uart16550.h"
+#include "core/pci/Ncr53c810.h"
 #include "core/pci/ScsiDevice.h"
 #include "core/storage/CdImage.h"
 #include "core/storage/DiskImage.h"
@@ -998,7 +1003,358 @@ TestDiskWriteErrors()
 }
 
 
+// A floppy image in memory (shorter than the disk it stands for).
+class MemoryFloppy : public DiskImage {
+public:
+	MemoryFloppy(size_t size) : data(size)
+	{
+		for (size_t i = 0; i < size; i++)
+			data[i] = (u8)(i / 512 + 1);
+	}
+	virtual u64 Size() const { return data.size(); }
+	virtual bool IsReadOnly() const { return false; }
+	virtual bool Read(u64 offset, void* buffer, size_t length)
+	{
+		u8* out = (u8*)buffer;
+		for (size_t i = 0; i < length; i++)
+			out[i] = offset + i < data.size() ? data[offset + i] : 0;
+		return true;
+	}
+	virtual bool Write(u64 offset, const void* buffer, size_t length)
+	{
+		if (offset + length > data.size())
+			data.resize(offset + length);
+		memcpy(data.data() + offset, buffer, length);
+		return true;
+	}
+	virtual std::string Path() const { return "/memory.img"; }
+	virtual const char* Format() const { return "raw"; }
+
+	std::vector<u8> data;
+};
+
+
+// ISA DMA channel 2 into a 256 KB memory.
+struct FloppyRig {
+	FloppyRig()
+		:
+		memory(0x40000, 0xee),
+		fdc(scheduler, 1000000, dma)
+	{
+		dma.SetMemoryAccess(
+			[this](u32 address, void* buffer, u32 length) {
+				memcpy(buffer, &memory[address % memory.size()], length);
+			},
+			[this](u32 address, const void* buffer, u32 length) {
+				memcpy(&memory[address % memory.size()], buffer, length);
+			});
+		fdc.SetIrqCallback([this](bool level) { irq = level; });
+	}
+
+	void Run(u64 us)
+	{
+		now += us;
+		scheduler.SetNow(now);
+		scheduler.RunDue(now);
+	}
+
+	void Out(u8 value)
+	{
+		fdc.IoWrite8(0x3f5, value);
+	}
+
+	std::vector<u8> Command(std::initializer_list<u8> bytes, bool wait)
+	{
+		for (u8 b : bytes)
+			Out(b);
+		for (int i = 0; wait && i < 300; i++)		// 300 ms
+			Run(1000);
+		std::vector<u8> result;
+		while ((fdc.IoRead8(0x3f4) & 0xc0) == 0xc0)
+			result.push_back(fdc.IoRead8(0x3f5));
+		return result;
+	}
+
+	// DMA channel 2 to memory at 'address' for 'length' bytes.
+	void SetupDma(u32 address, u32 length)
+	{
+		dma.IoWrite8(0x0a, 0x06);			// mask channel 2
+		dma.IoWrite8(0x0b, 0x46);			// single, write to memory
+		dma.IoWrite8(0x0c, 0);
+		dma.IoWrite8(0x04, address & 0xff);
+		dma.IoWrite8(0x04, (address >> 8) & 0xff);
+		dma.IoWrite8(0x81, (address >> 16) & 0xff);
+		dma.IoWrite8(0x05, (length - 1) & 0xff);
+		dma.IoWrite8(0x05, ((length - 1) >> 8) & 0xff);
+		dma.IoWrite8(0x0a, 0x02);			// unmask
+	}
+
+	Scheduler scheduler;
+	u64 now = 0;
+	std::vector<u8> memory;
+	Dma8237 dma;
+	Fdc82077 fdc;
+	bool irq = false;
+};
+
+
+void
+TestFloppy()
+{
+	// NetBSD/bebox's boot.fs: 134656 bytes, a 1.44 MB disk
+	{
+		FloppyRig rig;
+		std::string error;
+		Check(rig.fdc.InsertDisk(1,
+				std::unique_ptr<DiskImage>(new MemoryFloppy(134656)), false,
+				error), "floppy: a short image is taken");
+		Check(!rig.fdc.InsertDisk(0,
+				std::unique_ptr<DiskImage>(new MemoryFloppy(1000)), false,
+				error), "floppy: not a whole number of sectors");
+		Check(!rig.fdc.InsertDisk(0,
+				std::unique_ptr<DiskImage>(new MemoryFloppy(3000000)), false,
+				error), "floppy: larger than 2.88 MB");
+	}
+
+	// the boot ROM's way: DOR 0x2d (drive 1, motor B) and commands to
+	// unit 1; NetBSD's boot program: the same DOR, reads from unit 0
+	FloppyRig rig;
+	std::string error;
+	MemoryFloppy* image = new MemoryFloppy(134656);
+	rig.fdc.InsertDisk(1, std::unique_ptr<DiskImage>(image), false, error);
+	rig.fdc.IoWrite8(0x3f2, 0x00);
+	rig.fdc.IoWrite8(0x3f2, 0x2d);
+	rig.Run(2000);
+	Check(rig.irq, "floppy: the reset interrupts");
+	// no sense interrupts after the reset: the recalibrate's own status
+	std::vector<u8> sense;
+	rig.Command({ 0x07, 0x01 }, true);
+	sense = rig.Command({ 0x08 }, false);
+	Check(sense.size() == 2 && sense[0] == 0x21 && sense[1] == 0,
+		"floppy: a seek interrupt ends the reset polling");
+	rig.Command({ 0x0f, 0x00, 0x02 }, true);	// seek unit 0, cylinder 2
+	sense = rig.Command({ 0x08 }, false);
+	Check(sense.size() == 2 && sense[0] == 0x20 && sense[1] == 2,
+		"floppy: seek of unit 0 with drive 1 selected");
+	rig.fdc.IoWrite8(0x3f7, 0);					// 500 kbit/s
+	// cylinder 2, head 1, sector 3 of unit 0 (the DOR's drive 1)
+	rig.SetupDma(0x1000, 512);
+	std::vector<u8> result = rig.Command({ 0xe6, 0x04, 2, 1, 3, 2, 18, 0x1b,
+		0xff }, true);
+	u32 lba = (2 * 2 + 1) * 18 + 3 - 1;
+	Check(result.size() == 7 && (result[0] & 0xc0) == 0
+		&& rig.memory[0x1000] == (u8)(lba + 1)
+		&& rig.memory[0x11ff] == (u8)(lba + 1),
+		"floppy: unit 0 reads the drive the DOR selects");
+	// the ROM: a whole cylinder (18 KB) from 0xec20, across 64 KB
+	rig.Command({ 0x0f, 0x01, 0x00 }, true);
+	rig.Command({ 0x08 }, false);
+	rig.SetupDma(0xec20, 36 * 512);
+	result = rig.Command({ 0xe6, 0x01, 0, 0, 1, 2, 18, 0x1b, 0xff }, true);
+	u32 crossing = 0x10000 - 0xec20;		// at offset 0x13e0 of sector 9
+	Check(result.size() == 7 && rig.memory[0x10000] == (u8)(crossing / 512 + 1)
+		&& rig.memory[0x13420 - 1] == 36 && rig.memory[0x0000] == 0xee,
+		"floppy: DMA across a 64 KB boundary goes on into the next page");
+	// past the end of the short image: zeros
+	rig.SetupDma(0x2000, 512);
+	result = rig.Command({ 0xe6, 0x01, 79, 1, 18, 2, 18, 0x1b, 0xff }, true);
+	Check(result.size() == 7 && (result[0] & 0xc0) == 0
+		&& rig.memory[0x2000] == 0 && rig.memory[0x21ff] == 0,
+		"floppy: sectors past a short image read as zeros");
+	// drive 0 selected in the DOR: no disk there
+	rig.fdc.IoWrite8(0x3f2, 0x1c);
+	rig.SetupDma(0x3000, 512);
+	result = rig.Command({ 0xe6, 0x01, 0, 0, 1, 2, 18, 0x1b, 0xff }, true);
+	Check(result.size() == 7 && (result[0] & 0xc0) == 0x40
+		&& rig.memory[0x3000] == 0xee,
+		"floppy: drive 0 selected, no disk read");
+}
+
+
 // "CATEGORY=LEVEL" settings (the app's and bebox-headless' --log).
+// The 53C810 goes on with SCRIPTS while it selects, up to the first
+// instruction that needs the bus; a selection timeout comes later, once.
+// NetBSD's siop scheduler clears its slot by a memory move right after
+// the SELECT: halting at the SELECT left the slot set, and the driver
+// selected the finished command again (the kernel panicked).
+void
+TestScsiSelectionTimeout()
+{
+	PhysBus bus;
+	IoSpace io;
+	PciBus pci;
+	Mpc105 bridge(bus, io, pci);
+	Scheduler scheduler;
+	const u64 ticksPerSecond = 1000000;
+	std::vector<u8> memory(0x10000, 0);
+	bus.MapMemory(0, (u32)memory.size(), memory.data(), true);
+	Ncr53c810 scsi(bus, io, bridge, scheduler, ticksPerSecond);
+	bool irq = false;
+	scsi.SetIrqCallback([&irq](bool level) { irq = level; });
+	u64 now = 0;
+	auto run = [&](u64 us) {
+		for (u64 i = 0; i < us; i += 100) {
+			now += 100;
+			scheduler.SetNow(now);
+			scheduler.RunDue(now);
+		}
+	};
+	// SCRIPTS at 0x1000, seen from PCI at 0x80000000 + address
+	const u32 pciBase = 0x80000000;
+	auto put = [&](u32 address, u32 value) {
+		memory[address] = (u8)value;
+		memory[address + 1] = (u8)(value >> 8);
+		memory[address + 2] = (u8)(value >> 16);
+		memory[address + 3] = (u8)(value >> 24);
+	};
+	auto get = [&](u32 address) {
+		return memory[address] | memory[address + 1] << 8
+			| memory[address + 2] << 16 | (u32)memory[address + 3] << 24;
+	};
+	put(0x1000, 0x41030000);				// SELECT ATN 3, alternate
+	put(0x1004, pciBase + 0x1100);
+	put(0x1008, 0xc0000004);				// MOVE MEMORY 4, 0x2000, 0x2004
+	put(0x100c, pciBase + 0x2000);
+	put(0x1010, pciBase + 0x2004);
+	put(0x1014, 0x0e000001);				// MOVE 1, 0x2010, WHEN MSG_OUT
+	put(0x1018, pciBase + 0x2010);
+	put(0x101c, 0x98080000);				// INT 0x99
+	put(0x1020, 0x99);
+	put(0x2000, 0x80000000);				// "JUMP IF FALSE": slot free
+	put(0x2004, 0x80080000);				// the busy slot
+
+	scsi.WriteRegister(0x48, 0x0b);			// STIME0: 128 ms
+	scsi.WriteRegister(0x40, 0xff);			// SIEN0
+	scsi.WriteRegister(0x41, 0xff);			// SIEN1
+	scsi.WriteRegister(0x39, 0xff);			// DIEN
+	u32 start = pciBase + 0x1000;
+	for (int i = 0; i < 4; i++)
+		scsi.WriteRegister(0x2c + i, (u8)(start >> (i * 8)));
+	run(1000);
+	u32 dsp = 0;
+	for (int i = 0; i < 4; i++)
+		dsp |= (u32)scsi.ReadRegister(0x2c + i) << (i * 8);
+	Check(get(0x2004) == 0x80000000 && !irq
+		&& (scsi.ReadRegister(0x14) & 0x03) == 0
+		&& dsp == pciBase + 0x1014,
+		"SCSI: SCRIPTS go on while selecting an absent target");
+	run(130000);
+	bool raised = irq;
+	u8 istat = scsi.ReadRegister(0x14);
+	u8 sist0 = scsi.ReadRegister(0x42);
+	u8 sist1 = scsi.ReadRegister(0x43);
+	Check(raised && (istat & 0x02) != 0 && sist0 == 0 && sist1 == 0x04,
+		"SCSI: then a selection timeout (SIST1 STO)");
+	run(300000);
+	dsp = 0;
+	for (int i = 0; i < 4; i++)
+		dsp |= (u32)scsi.ReadRegister(0x2c + i) << (i * 8);
+	Check(!irq && (scsi.ReadRegister(0x14) & 0x03) == 0
+		&& dsp == pciBase + 0x1014,
+		"SCSI: one timeout, SCRIPTS halted at the bus instruction");
+}
+
+// VGA text mode as NetBSD's boot_vga sets it up (mode 3, CR13 = 40): a
+// row is 80 character cells. The rows were drawn 40 cells apart, so every
+// line showed twice, once at the start of its row and once halfway along
+// the row above.
+void
+TestVgaTextRows()
+{
+	S3Test t;
+	FrameCapture frame;
+	t.fCard.SetVideoSink(&frame);
+	auto seq = [&](u8 index, u8 value) {
+		t.fIo.Write(0x3c4, index, 1);
+		t.fIo.Write(0x3c5, value, 1);
+	};
+	auto gc = [&](u8 index, u8 value) {
+		t.fIo.Write(0x3ce, index, 1);
+		t.fIo.Write(0x3cf, value, 1);
+	};
+	seq(1, 0x00);			// 9 dot characters
+	seq(2, 0x03);
+	seq(3, 0x00);
+	seq(4, 0x02);			// odd/even
+	t.Crtc(0x01, 0x4f);		// 80 columns
+	t.Crtc(0x07, 0x1f);
+	t.Crtc(0x09, 0x4f);		// 16 lines a character
+	t.Crtc(0x0a, 0x20);		// no cursor
+	t.Crtc(0x12, 0x8f);		// 400 lines
+	t.Crtc(0x13, 0x28);
+	t.Crtc(0x17, 0xa3);
+	gc(5, 0x10);
+	gc(6, 0x0e);			// text, B8000
+	t.fIo.Read(0x3da, 1);
+	t.fIo.Write(0x3c0, 0x07, 1);	// attribute 7: color 0x3f
+	t.fIo.Write(0x3c0, 0x3f, 1);
+	t.fIo.Write(0x3c0, 0x20, 1);	// display on
+	t.fIo.Write(0x3c8, 0x3f, 1);	// DAC 0x3f: white
+	for (int i = 0; i < 3; i++)
+		t.fIo.Write(0x3c9, 0x3f, 1);
+	for (int line = 0; line < 16; line++)		// character 'A': all on
+		t.fCard.Vram()[(('A' * 32 + line) * 4 + 2)] = 0xff;
+	// 'A' at row 1, column 0: cell 80 (bytes 160 and 161)
+	t.fCard.LegacyWrite(0x18000 + 160, 'A');
+	t.fCard.LegacyWrite(0x18000 + 161, 0x07);
+	t.fCard.RenderFrame();
+	Check(frame.Pixel(0, 16) == 0xffffff && frame.Pixel(0, 32) == 0
+		&& frame.Pixel(360, 0) == 0,
+		"VGA text: 80 cells a row (CR13 = 40), the line shown once");
+}
+
+// A disk reports its geometry in MODE SENSE pages 3 and 4. NetBSD's boot
+// program and sd driver ask for page 4 (with and without block
+// descriptors), and got "illegal request" (ASC 0x24) four times a boot.
+void
+TestScsiDiskGeometry()
+{
+	ScsiDisk disk(std::unique_ptr<DiskImage>(new MemoryFloppy(8 << 20)),
+		"BeBox", "Disk");
+	RunScsi(disk, { 0x00, 0, 0, 0, 0, 0 });		// the unit attention
+	std::vector<u8> data;
+	u8 status = RunScsi(disk, { 0x1a, 0x08, 0x04, 0, 28, 0 }, &data);
+	Check(status == kScsiStatusGood && data.size() == 28 && data[3] == 0
+		&& data[4] == 0x04 && data[5] == 0x16
+		&& ((data[6] << 16) | (data[7] << 8) | data[8]) == 8
+		&& data[9] == 64,
+		"SCSI disk: rigid geometry page, 8 cylinders of 64 heads");
+	status = RunScsi(disk, { 0x1a, 0x00, 0x03, 0, 36, 0 }, &data);
+	Check(status == kScsiStatusGood && data.size() == 36 && data[3] == 8
+		&& data[12] == 0x03 && data[22] == 0 && data[23] == 32
+		&& data[24] == 0x02 && data[25] == 0x00,
+		"SCSI disk: format device page, 32 sectors of 512 bytes");
+	status = RunScsi(disk, { 0x1a, 0x08, 0x05, 0, 36, 0 }, &data);
+	Check(status == kScsiStatusCheckCondition && ScsiSense(disk) == 0x524,
+		"SCSI disk: no flexible disk page");
+}
+
+// The 8259's poll command as NetBSD/powerpc uses it (OCW3 0x0c, then a
+// read): the highest request with bit 7 set, or level 7 without it when
+// nothing is pending. NetBSD polls again after each interrupt until it
+// reads 7; reading 0 (IRQ 0 to it) kept it polling forever and the
+// keyboard stayed dead at the installer.
+void
+TestPicPoll()
+{
+	Pic8259 pic("test");
+	pic.Write(0, 0x11);			// ICW1: cascade, ICW4
+	pic.Write(1, 0x08);			// ICW2: vectors 8-15
+	pic.Write(1, 0x04);			// ICW3
+	pic.Write(1, 0x01);			// ICW4: 8086 mode
+	pic.Write(1, 0xa5);			// IRQ 1 open (NetBSD's mask)
+	pic.Write(0, 0x0c);
+	Check(pic.Read(0) == 0x07, "8259 poll: nothing pending reads level 7");
+	pic.SetLine(1, true);
+	pic.Write(0, 0x0c);
+	u8 polled = pic.Read(0);
+	pic.Write(0, 0xe1);			// rotate on specific EOI, IRQ 1
+	pic.SetLine(1, false);
+	pic.Write(0, 0x0c);
+	Check(polled == 0x81 && pic.Read(0) == 0x07 && pic.Isr() == 0,
+		"8259 poll: IRQ 1 once, then level 7");
+}
+
 void
 TestLogConfigure()
 {
@@ -1112,6 +1468,7 @@ main()
 	TestS3Dac();
 	TestS3Engine();
 	TestS3Cursor();
+	TestVgaTextRows();
 	TestChangedLines();
 	TestCirrusCursor();
 	TestCdChange();
@@ -1120,6 +1477,10 @@ main()
 	TestThreadGovernor();
 	TestTimerDestroyed();
 	TestDiskWriteErrors();
+	TestFloppy();
+	TestScsiSelectionTimeout();
+	TestScsiDiskGeometry();
+	TestPicPoll();
 	TestLogConfigure();
 	printf("%d failures\n", sFailures);
 	return sFailures == 0 ? 0 : 1;

@@ -95,6 +95,9 @@ public:
 	virtual	Kbc8042&			Keyboard() { return *fKeyboard; }
 			IdeController&		Ide() { return *fIde; }
 	virtual	Fdc82077*			Floppy() { return fFloppy.get(); }
+			// The boot ROM selects drive 1 (DOR 0x2d) and so does
+			// NetBSD/bebox's fd0 ("fd0 at fdc0 drive 1").
+	virtual	int					FloppyUnit() const { return 1; }
 	virtual	JoystickAdc*		GamePorts() { return fAdc.get(); }
 			Ncr53c810&			Scsi() { return *fScsi; }
 			Uart16550*			Serial(int index)

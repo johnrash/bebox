@@ -111,10 +111,10 @@ Ncr53c810::Ncr53c810(PhysBus& bus, IoSpace& io, Mpc105& bridge,
 	fTimer.reset(new Timer(scheduler, [this]() { _Run(); }, "ncr53c810"));
 	fSelectionTimer.reset(new Timer(scheduler, [this]() {
 		BB_LOG(kLogScsi, kLogTrace, "selection timeout (wait %d)", fWait);
-		if (fWait != kWaitSelection)
+		if (!fSelecting)
 			return;
-		fWait = kNotWaiting;
-		_ScsiInterrupt(0, SIST1_STO);
+		fSelecting = false;
+		_ScsiInterrupt(0, SIST1_STO);		// fatal: SCRIPTS halt
 	}, "ncr53c810-selection"));
 	Reset();
 }
@@ -153,6 +153,7 @@ Ncr53c810::Reset()
 	fCarry = false;
 	fRunning = false;
 	fWait = kNotWaiting;
+	fSelecting = false;
 	fTimer->Cancel();
 	fSelectionTimer->Cancel();
 	_BusReset();
@@ -399,6 +400,13 @@ Ncr53c810::WriteRegister(u32 offset, u8 value)
 void
 Ncr53c810::_BusReset()
 {
+	if (fSelecting) {
+		// a bus reset ends the selection; no timeout follows
+		fSelecting = false;
+		fSelectionTimer->Cancel();
+		if (fWait == kWaitSelection)
+			fWait = kNotWaiting;
+	}
 	fTarget = -1;
 	fPhase = kPhaseBusFree;
 	fAttention = false;
@@ -711,6 +719,15 @@ Ncr53c810::_Step()
 	BB_LOG(kLogScsi, kLogTrace, "scripts %08x: %08x %08x", dsp - 8, first,
 		second);
 
+	if (fSelecting && _NeedsConnection(first)) {
+		// Wait here for the selection to end (only a timeout can, as
+		// present targets answer at once): the timeout interrupt then
+		// leaves DSP at this instruction.
+		_SetReg32(DSP, dsp - 8);
+		fWait = kWaitSelection;
+		return false;
+	}
+
 	switch (first >> 30) {
 		case 0:
 			return _BlockMove(first >> 24, first & 0xffffff, second);
@@ -727,6 +744,25 @@ Ncr53c810::_Step()
 			_SetReg32(TEMP, destination);
 			return _MemoryMove(first, second, destination);
 		}
+	}
+}
+
+
+// Whether an instruction needs a connected target: block moves, phase
+// tests and the bus I/O instructions (SELECT, WAIT DISCONNECT, WAIT
+// RESELECT). Register, memory and plain flow instructions do not.
+bool
+Ncr53c810::_NeedsConnection(u32 first) const
+{
+	switch (first >> 30) {
+		case 0:
+			return true;
+		case 1:
+			return ((first >> 27) & 7) <= 2;
+		case 2:
+			return (first & (1u << 17)) != 0;
+		default:
+			return false;
 	}
 }
 
@@ -893,18 +929,20 @@ Ncr53c810::_IoInstruction(u32 first, u32 second)
 				return true;
 			}
 			{
-				// selection timeout
+				// No target answers. The chip keeps selecting while
+				// SCRIPTS go on, up to the next instruction that needs the
+				// bus (NetBSD's siop scheduler clears its slot right after
+				// the SELECT, and expects the timeout to come later).
 				int sel = fRegs[STIME0] & 0x0f;
 				BB_LOG(kLogScsi, kLogDebug, "no target %d (timeout %d)", id,
 					sel);
-				if (sel == 0) {
-					fWait = kWaitSelection;		// never times out
-					return false;
-				}
+				fSelecting = true;
+				if (sel == 0)
+					return true;		// never times out
 				u64 us = (u64)125 << (sel - 1);
-				fWait = kWaitSelection;
+				fSelecting = true;
 				fSelectionTimer->ArmIn(us * fTicksPerSecond / 1000000);
-				return false;
+				return true;
 			}
 		case 1:		// WAIT DISCONNECT
 			if (fTarget >= 0 && !fAckHeld && fPhase == kPhaseBusFree)

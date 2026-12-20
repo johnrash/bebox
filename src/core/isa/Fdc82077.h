@@ -4,7 +4,9 @@
  * Copyright 2026, the BeBox emulator authors. MIT License.
  *
  * Ports 0x3f0-0x3f5 and 0x3f7, IRQ6 (Be bit 18), ISA DMA channel 2.
- * Images: 720 KB, 1.44 MB or 2.88 MB raw sector dumps.
+ * Images: 360 KB, 720 KB, 1.2 MB, 1.44 MB or 2.88 MB raw sector dumps,
+ * or images cut short after their last used sector (taken as 1.44 MB or
+ * 2.88 MB disks).
  */
 #ifndef BEBOX_FDC_82077_H
 #define BEBOX_FDC_82077_H
@@ -41,6 +43,13 @@ public:
 			// handler for that interrupt early on).
 			void				SetResetPolling(bool polling)
 									{ fResetPolling = polling; }
+			// In PC AT mode the 82077AA's drive select lines come from the
+			// DOR: the drive the DOR selects steps, reads and writes, while
+			// a command's drive bits only pick the controller's cylinder
+			// register and the status it reports. The Hobbit's controller
+			// addresses the command's drive.
+			void				SetDriveSelectFromDor(bool fromDor)
+									{ fDorSelects = fromDor; }
 
 			// Inserts or ejects (null) a disk. Returns false if the image
 			// has an unsupported size.
@@ -84,6 +93,14 @@ private:
 			void				_Result(std::initializer_list<u8> bytes,
 									bool irq);
 			int					_CommandLength(u8 command) const;
+			// The drive that steps, reads and writes for a command with
+			// drive bits 'ds': the one the DOR selects (none for drives 2
+			// and 3), or without DOR selection the command's.
+			Drive&				_DriveFor(int ds)
+									{ int unit = fDorSelects ? fDor & 3
+										: ds & 1;
+									  return unit < 2 ? fDrives[unit]
+										: fNoDrive; }
 			u64					_Ms(u64 ms) const
 									{ return ms * fTicksPerSecond / 1000; }
 
@@ -91,9 +108,11 @@ private:
 			u64					fTicksPerSecond;
 			DmaChannels&		fDma;
 			bool				fResetPolling = true;
+			bool				fDorSelects = true;
 			IrqCallback			fIrq;
 			ActivityCallback	fActivity;
 			Drive				fDrives[2];
+			Drive				fNoDrive;		// drives 2 and 3
 
 			u8					fDor;
 			u8					fDataRate;
@@ -104,6 +123,7 @@ private:
 			bool				fIrqLevel;
 			int					fResetSenses;	// pending sense interrupts
 			u8					fSeekStatus[4];	// ST0 for sense interrupt
+			u8					fPcn[4];		// present cylinder numbers
 			bool				fSeekPending[4];
 			bool				fNonDma;
 			u8					fSpecify[2];
@@ -113,7 +133,8 @@ private:
 			u8					fPerpendicular;
 
 			// current transfer
-			int					fXferDrive;
+			int					fXferDrive;		// the command's DS bits
+			int					fXferUnit;		// the drive the DOR selects
 			int					fXferCylinder;
 			int					fXferHead;
 			int					fXferSector;

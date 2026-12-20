@@ -65,7 +65,7 @@ private:
 
 	enum WaitState {
 		kNotWaiting,
-		kWaitSelection,		// selection timeout pending
+		kWaitSelection,		// stalled until the selection ends
 		kWaitReselect		// WAIT RESELECT (no target reconnects)
 	};
 
@@ -89,6 +89,7 @@ private:
 			bool				_IoInstruction(u32 first, u32 second);
 			bool				_ReadWrite(u32 first);
 			bool				_TransferControl(u32 first, u32 second);
+			bool				_NeedsConnection(u32 first) const;
 			bool				_MemoryMove(u32 first, u32 source,
 									u32 destination);
 			u32					_Fetch32(u32 address);
@@ -125,6 +126,7 @@ private:
 			bool				fCarry;
 			bool				fRunning;
 			WaitState			fWait;
+			bool				fSelecting;		// selection under way
 			bool				fIrqLevel;
 			std::unique_ptr<Timer> fTimer;
 			std::unique_ptr<Timer> fSelectionTimer;
