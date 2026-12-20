@@ -26,6 +26,7 @@
 #include "core/isa/Ne2000.h"
 #include "core/isa/Rtc146818.h"
 #include "core/isa/Uart16550.h"
+#include "core/pci/Ncr53c810.h"
 #include "core/pci/ScsiDevice.h"
 #include "core/storage/CdImage.h"
 #include "core/storage/DiskImage.h"
@@ -1170,6 +1171,88 @@ TestFloppy()
 
 
 // "CATEGORY=LEVEL" settings (the app's and bebox-headless' --log).
+// The 53C810 goes on with SCRIPTS while it selects, up to the first
+// instruction that needs the bus; a selection timeout comes later, once.
+// NetBSD's siop scheduler clears its slot by a memory move right after
+// the SELECT: halting at the SELECT left the slot set, and the driver
+// selected the finished command again (the kernel panicked).
+void
+TestScsiSelectionTimeout()
+{
+	PhysBus bus;
+	IoSpace io;
+	PciBus pci;
+	Mpc105 bridge(bus, io, pci);
+	Scheduler scheduler;
+	const u64 ticksPerSecond = 1000000;
+	std::vector<u8> memory(0x10000, 0);
+	bus.MapMemory(0, (u32)memory.size(), memory.data(), true);
+	Ncr53c810 scsi(bus, io, bridge, scheduler, ticksPerSecond);
+	bool irq = false;
+	scsi.SetIrqCallback([&irq](bool level) { irq = level; });
+	u64 now = 0;
+	auto run = [&](u64 us) {
+		for (u64 i = 0; i < us; i += 100) {
+			now += 100;
+			scheduler.SetNow(now);
+			scheduler.RunDue(now);
+		}
+	};
+	// SCRIPTS at 0x1000, seen from PCI at 0x80000000 + address
+	const u32 pciBase = 0x80000000;
+	auto put = [&](u32 address, u32 value) {
+		memory[address] = (u8)value;
+		memory[address + 1] = (u8)(value >> 8);
+		memory[address + 2] = (u8)(value >> 16);
+		memory[address + 3] = (u8)(value >> 24);
+	};
+	auto get = [&](u32 address) {
+		return memory[address] | memory[address + 1] << 8
+			| memory[address + 2] << 16 | (u32)memory[address + 3] << 24;
+	};
+	put(0x1000, 0x41030000);				// SELECT ATN 3, alternate
+	put(0x1004, pciBase + 0x1100);
+	put(0x1008, 0xc0000004);				// MOVE MEMORY 4, 0x2000, 0x2004
+	put(0x100c, pciBase + 0x2000);
+	put(0x1010, pciBase + 0x2004);
+	put(0x1014, 0x0e000001);				// MOVE 1, 0x2010, WHEN MSG_OUT
+	put(0x1018, pciBase + 0x2010);
+	put(0x101c, 0x98080000);				// INT 0x99
+	put(0x1020, 0x99);
+	put(0x2000, 0x80000000);				// "JUMP IF FALSE": slot free
+	put(0x2004, 0x80080000);				// the busy slot
+
+	scsi.WriteRegister(0x48, 0x0b);			// STIME0: 128 ms
+	scsi.WriteRegister(0x40, 0xff);			// SIEN0
+	scsi.WriteRegister(0x41, 0xff);			// SIEN1
+	scsi.WriteRegister(0x39, 0xff);			// DIEN
+	u32 start = pciBase + 0x1000;
+	for (int i = 0; i < 4; i++)
+		scsi.WriteRegister(0x2c + i, (u8)(start >> (i * 8)));
+	run(1000);
+	u32 dsp = 0;
+	for (int i = 0; i < 4; i++)
+		dsp |= (u32)scsi.ReadRegister(0x2c + i) << (i * 8);
+	Check(get(0x2004) == 0x80000000 && !irq
+		&& (scsi.ReadRegister(0x14) & 0x03) == 0
+		&& dsp == pciBase + 0x1014,
+		"SCSI: SCRIPTS go on while selecting an absent target");
+	run(130000);
+	bool raised = irq;
+	u8 istat = scsi.ReadRegister(0x14);
+	u8 sist0 = scsi.ReadRegister(0x42);
+	u8 sist1 = scsi.ReadRegister(0x43);
+	Check(raised && (istat & 0x02) != 0 && sist0 == 0 && sist1 == 0x04,
+		"SCSI: then a selection timeout (SIST1 STO)");
+	run(300000);
+	dsp = 0;
+	for (int i = 0; i < 4; i++)
+		dsp |= (u32)scsi.ReadRegister(0x2c + i) << (i * 8);
+	Check(!irq && (scsi.ReadRegister(0x14) & 0x03) == 0
+		&& dsp == pciBase + 0x1014,
+		"SCSI: one timeout, SCRIPTS halted at the bus instruction");
+}
+
 void
 TestLogConfigure()
 {
@@ -1292,6 +1375,7 @@ main()
 	TestTimerDestroyed();
 	TestDiskWriteErrors();
 	TestFloppy();
+	TestScsiSelectionTimeout();
 	TestLogConfigure();
 	printf("%d failures\n", sFailures);
 	return sFailures == 0 ? 0 : 1;
