@@ -1253,6 +1253,55 @@ TestScsiSelectionTimeout()
 		"SCSI: one timeout, SCRIPTS halted at the bus instruction");
 }
 
+// VGA text mode as NetBSD's boot_vga sets it up (mode 3, CR13 = 40): a
+// row is 80 character cells. The rows were drawn 40 cells apart, so every
+// line showed twice, once at the start of its row and once halfway along
+// the row above.
+void
+TestVgaTextRows()
+{
+	S3Test t;
+	FrameCapture frame;
+	t.fCard.SetVideoSink(&frame);
+	auto seq = [&](u8 index, u8 value) {
+		t.fIo.Write(0x3c4, index, 1);
+		t.fIo.Write(0x3c5, value, 1);
+	};
+	auto gc = [&](u8 index, u8 value) {
+		t.fIo.Write(0x3ce, index, 1);
+		t.fIo.Write(0x3cf, value, 1);
+	};
+	seq(1, 0x00);			// 9 dot characters
+	seq(2, 0x03);
+	seq(3, 0x00);
+	seq(4, 0x02);			// odd/even
+	t.Crtc(0x01, 0x4f);		// 80 columns
+	t.Crtc(0x07, 0x1f);
+	t.Crtc(0x09, 0x4f);		// 16 lines a character
+	t.Crtc(0x0a, 0x20);		// no cursor
+	t.Crtc(0x12, 0x8f);		// 400 lines
+	t.Crtc(0x13, 0x28);
+	t.Crtc(0x17, 0xa3);
+	gc(5, 0x10);
+	gc(6, 0x0e);			// text, B8000
+	t.fIo.Read(0x3da, 1);
+	t.fIo.Write(0x3c0, 0x07, 1);	// attribute 7: color 0x3f
+	t.fIo.Write(0x3c0, 0x3f, 1);
+	t.fIo.Write(0x3c0, 0x20, 1);	// display on
+	t.fIo.Write(0x3c8, 0x3f, 1);	// DAC 0x3f: white
+	for (int i = 0; i < 3; i++)
+		t.fIo.Write(0x3c9, 0x3f, 1);
+	for (int line = 0; line < 16; line++)		// character 'A': all on
+		t.fCard.Vram()[(('A' * 32 + line) * 4 + 2)] = 0xff;
+	// 'A' at row 1, column 0: cell 80 (bytes 160 and 161)
+	t.fCard.LegacyWrite(0x18000 + 160, 'A');
+	t.fCard.LegacyWrite(0x18000 + 161, 0x07);
+	t.fCard.RenderFrame();
+	Check(frame.Pixel(0, 16) == 0xffffff && frame.Pixel(0, 32) == 0
+		&& frame.Pixel(360, 0) == 0,
+		"VGA text: 80 cells a row (CR13 = 40), the line shown once");
+}
+
 void
 TestLogConfigure()
 {
@@ -1366,6 +1415,7 @@ main()
 	TestS3Dac();
 	TestS3Engine();
 	TestS3Cursor();
+	TestVgaTextRows();
 	TestChangedLines();
 	TestCirrusCursor();
 	TestCdChange();

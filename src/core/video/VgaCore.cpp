@@ -456,6 +456,8 @@ VgaCore::ComputeMode(DisplayMode& mode)
 	mode.height = _StandardHeight();
 	mode.width = _StandardWidth();
 	if ((fGc[6] & 1) == 0) {
+		// In word mode a text row is CR13 x 2 character cells (CR13 is
+		// 40 for 80 columns); pitch and start count cells.
 		mode.format = kText;
 		mode.start = _StandardStart();
 		mode.pitch = fCrtc[0x13] * 2;
@@ -800,7 +802,7 @@ VgaCore::_RenderAll(const DisplayMode& mode, int width, int height)
 				& 1) != 0;
 			for (int row = 0; row < rows; row++) {
 				for (int column = 0; column < columns; column++) {
-					u32 cell = mode.start + row * (mode.pitch / 2) + column;
+					u32 cell = mode.start + row * mode.pitch + column;
 					u8 character = vram[(cell * 4) & mask];
 					u8 attribute = vram[(cell * 4 + 1) & mask];
 					u32 font = (attribute & 0x08) != 0 ? fontA : fontB;
