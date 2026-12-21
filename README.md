@@ -4,7 +4,8 @@ dual-processor computer that BeOS was born on. It runs both PowerPC models
 from their original boot ROMs, with BeOS for PowerPC from Developer Release
 6 through R5.0.3. It also runs the Hobbit prototypes that came before them,
 built around two AT&T Hobbit processors, with Be's 1993-94 system from
-their surviving disks.
+their surviving disks. NetBSD/bebox 8.2 boots and installs too, from its
+boot floppy.
 
 <p>
   <a href="screenshots/screenshotrom.png"><img src="screenshots/screenshotrom.png" alt="The BeBox boot ROM's Be logo" width="380"></a>
@@ -12,6 +13,7 @@ their surviving disks.
   <a href="screenshots/screenshotd6.png"><img src="screenshots/screenshotd6.png" alt="BeOS 1.1d6" width="380"></a>
   <a href="screenshots/screenshotr2.png"><img src="screenshots/screenshotr2.png" alt="BeOS R3 with GL Teapot, BeBounce and the CPU monitor" width="380"></a>
   <a href="screenshots/screenshot503.png"><img src="screenshots/screenshot503.png" alt="BeOS R5.0.3 on the BeBox" width="380"></a>
+  <a href="screenshots/screenshotnetbsd.png"><img src="screenshots/screenshotnetbsd.png" alt="NetBSD/bebox 8.2 at its login prompt" width="380"></a>
   <a href="screenshots/screenshotprefs.png"><img src="screenshots/screenshotprefs.png" alt="Bebox preferences" width="380"></a>
 </p>
 
