@@ -27,6 +27,9 @@
 #include "core/isa/Ne2000.h"
 #include "core/isa/Rtc146818.h"
 #include "core/isa/Uart16550.h"
+#include "core/host/SerialBackend.h"
+
+#include <deque>
 #include "core/pci/Ncr53c810.h"
 #include "core/pci/ScsiDevice.h"
 #include "core/storage/CdImage.h"
@@ -786,6 +789,77 @@ TestCdChange()
 }
 
 
+// A byte below the FIFO trigger level raises the IRQ only with the
+// character timeout, when IIR reports it (NetBSD's com driver sets an
+// 8-byte trigger and found IIR "none" on an earlier IRQ, which left no
+// edge on the ISA line for the timeout: typed input was lost).
+void
+TestUartFifoTriggerIrq()
+{
+	struct OneByte : SerialBackend {
+		std::deque<u8> input;
+		void Transmit(u8) override {}
+		int Receive() override
+		{
+			if (input.empty())
+				return -1;
+			u8 byte = input.front();
+			input.pop_front();
+			return byte;
+		}
+	} backend;
+	Scheduler scheduler;
+	const u64 ticksPerSecond = 1000000;
+	u64 now = 0;
+	auto run = [&](u64 ticks) {
+		now += ticks;
+		scheduler.SetNow(now);
+		scheduler.RunDue(now);
+	};
+	Uart16550 uart("serial1", 0x3f8, 1843200, scheduler, ticksPerSecond,
+		true);
+	bool irq = false;
+	int edges = 0;
+	uart.SetIrqCallback([&](bool level) {
+		if (level && !irq)
+			edges++;
+		irq = level;
+	});
+	uart.SetBackend(&backend);
+	uart.IoWrite8(0x3fb, 0x80);		// DLAB: 115200 baud
+	uart.IoWrite8(0x3f8, 1);
+	uart.IoWrite8(0x3f9, 0);
+	uart.IoWrite8(0x3fb, 0x03);
+	uart.IoWrite8(0x3fc, 0x0b);		// DTR, RTS, OUT2
+	uart.IoWrite8(0x3fa, 0x81);		// FIFO on, trigger 8
+	uart.IoWrite8(0x3f9, 0x01);		// IER: received data
+	run(1000);
+	Check(!irq && uart.IoRead8(0x3fa) == 0xc1, "uart fifo: idle");
+	backend.input.push_back('\r');
+	u64 waited = 0;
+	while ((uart.IoRead8(0x3fd) & 0x01) == 0 && waited < 10000) {
+		run(10);
+		waited += 10;
+	}
+	Check(!irq && uart.IoRead8(0x3fa) == 0xc1,
+		"uart fifo: no IRQ below the trigger level before the timeout");
+	run(2000);		// 4 character times at 115200 baud: 0.35 ms
+	Check(irq && edges == 1 && uart.IoRead8(0x3fa) == 0xcc,
+		"uart fifo: character timeout raises the IRQ");
+	Check(uart.IoRead8(0x3f8) == '\r' && !irq
+			&& uart.IoRead8(0x3fa) == 0xc1,
+		"uart fifo: reading the byte clears the timeout");
+	for (int i = 0; i < 8; i++)
+		backend.input.push_back('a' + i);
+	waited = 0;
+	while (!irq && waited < 10000) {	// 87 us per byte once arriving
+		run(10);
+		waited += 10;
+	}
+	Check(irq && edges == 2 && uart.IoRead8(0x3fa) == 0xc4,
+		"uart fifo: trigger level raises the IRQ");
+}
+
 // F1 held for the boot ROM's debug output (BeBoxMachine::HoldDebugOutputKey)
 // goes down once the ROM turns scan code translation off and up as soon as
 // serial 4 sends a byte: the UART reports the bytes it sends (not those
@@ -1486,6 +1560,7 @@ main()
 	TestCirrusCursor();
 	TestCdChange();
 	TestDebugKeyRelease();
+	TestUartFifoTriggerIrq();
 	TestMemoryBanks();
 	TestThreadGovernor();
 	TestTimerDestroyed();

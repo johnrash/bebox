@@ -97,13 +97,29 @@ Uart16550::_CharacterTicks() const
 }
 
 
+// Whether the received data reaches the interrupt level: any byte without
+// the FIFO, the trigger level (FCR bits 6-7) with it.
+bool
+Uart16550::_RxTriggered() const
+{
+	static const size_t kTriggers[4] = { 1, 4, 8, 14 };
+	if ((fLsr & kLsrDr) == 0)
+		return false;
+	return !fFifoEnabled || fRxFifo.size() >= kTriggers[(fFcr >> 6) & 3];
+}
+
+
 void
 Uart16550::_UpdateIrq()
 {
 	bool pending = false;
 	if ((fIer & kIerLsr) != 0 && (fLsr & (kLsrOe | kLsrPe | kLsrFe | kLsrBi)))
 		pending = true;
-	if ((fIer & kIerRx) != 0 && ((fLsr & kLsrDr) != 0 || fTimeoutPending))
+	// With the FIFO on, received data below the trigger level interrupts
+	// only after the character timeout, as IIR reports it: an IRQ raised
+	// earlier would find IIR saying "none" and, on the edge-triggered ISA
+	// line, leave no edge for the timeout interrupt.
+	if ((fIer & kIerRx) != 0 && (fTimeoutPending || _RxTriggered()))
 		pending = true;
 	if ((fIer & kIerThre) != 0 && fThrePending)
 		pending = true;
@@ -176,16 +192,9 @@ Uart16550::_ReceiveByte(u8 byte)
 		fRxFifo.push_back(byte);
 	}
 	fLsr |= kLsrDr;
-	if (fFifoEnabled) {
-		static const size_t kTriggers[4] = { 1, 4, 8, 14 };
-		size_t trigger = kTriggers[(fFcr >> 6) & 3];
-		// Below the trigger level only the character timeout interrupts.
+	// Below the trigger level only the character timeout interrupts.
+	if (fFifoEnabled)
 		fTimeoutTimer->ArmIn(4 * _CharacterTicks());
-		if (fRxFifo.size() < trigger) {
-			_UpdateIrq();
-			return;
-		}
-	}
 	_UpdateIrq();
 }
 
@@ -314,9 +323,7 @@ Uart16550::IoRead8(u32 port)
 			else if ((fIer & kIerRx) != 0 && fTimeoutPending)
 				id = 0x0c;
 			else if ((fIer & kIerRx) != 0 && (fLsr & kLsrDr) != 0) {
-				static const size_t kTriggers[4] = { 1, 4, 8, 14 };
-				if (!fFifoEnabled
-					|| fRxFifo.size() >= kTriggers[(fFcr >> 6) & 3])
+				if (_RxTriggered())
 					id = 0x04;
 				else if ((fIer & kIerThre) != 0 && fThrePending)
 					id = 0x02;
