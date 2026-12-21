@@ -129,6 +129,19 @@ public:
 };
 
 
+
+void
+TestPciNoOptionRom()
+{
+	S3Test t;
+	t.fCard.ConfigWrite(0x30, 0xfffffffe, 4);	// size the expansion ROM
+	Check(t.fCard.ConfigRead(0x30, 4, 0) == 0,
+		"PCI: no expansion ROM, its base register reads 0");
+	t.fCard.ConfigWrite(0x30, 0x00800130, 4);
+	Check(t.fCard.ConfigRead(0x30, 4, 0) == 0,
+		"PCI: expansion ROM base ignores writes");
+}
+
 void
 TestS3Dac()
 {
@@ -1481,6 +1494,7 @@ main()
 	TestScsiSelectionTimeout();
 	TestScsiDiskGeometry();
 	TestPicPoll();
+	TestPciNoOptionRom();
 	TestLogConfigure();
 	printf("%d failures\n", sFailures);
 	return sFailures == 0 ? 0 : 1;
