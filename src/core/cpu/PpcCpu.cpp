@@ -621,10 +621,22 @@ PpcCpu::GetTimebase() const
 }
 
 
+u64
+PpcCpu::ReadTimebase() const
+{
+	u64 value = GetTimebase();
+	if (fConfig.timebaseWindow == 0)
+		return value;
+	return fBus.ObserveTimebase(value, fConfig.timebaseWindow);
+}
+
+
 void
 PpcCpu::SetTimebase(u64 value)
 {
 	fTbOffset = (s64)(value - _TimebaseTicks());
+	if (fConfig.timebaseWindow != 0)
+		fBus.ForgetTimebase();
 }
 
 
@@ -685,12 +697,12 @@ PpcCpu::ReadSpr(int spr, u32& value) const
 		case SPR_SDR1: value = fSdr1; return true;
 		case SPR_SRR0: value = fSrr0; return true;
 		case SPR_SRR1: value = fSrr1; return true;
-		case SPR_TBL_READ: value = (u32)GetTimebase(); return true;
-		case SPR_TBU_READ: value = (u32)(GetTimebase() >> 32); return true;
+		case SPR_TBL_READ: value = (u32)ReadTimebase(); return true;
+		case SPR_TBU_READ: value = (u32)(ReadTimebase() >> 32); return true;
 		// Architecturally write-only, but the 603 reads the timebase
 		// through them in supervisor mode, and BeOS's kernel does so.
-		case SPR_TBL_WRITE: value = (u32)GetTimebase(); return true;
-		case SPR_TBU_WRITE: value = (u32)(GetTimebase() >> 32); return true;
+		case SPR_TBL_WRITE: value = (u32)ReadTimebase(); return true;
+		case SPR_TBU_WRITE: value = (u32)(ReadTimebase() >> 32); return true;
 		case SPR_SPRG0: case SPR_SPRG1: case SPR_SPRG2: case SPR_SPRG3:
 			value = fSprg[spr - SPR_SPRG0];
 			return true;

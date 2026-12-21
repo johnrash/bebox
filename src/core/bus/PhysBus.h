@@ -92,6 +92,18 @@ public:
 			void				DmaWrite(u32 address, const void* buffer,
 									u32 length);
 
+			// The timebase as the processors read it: the largest value
+			// read so far. A processor runs its time slice before or
+			// after the other one (or on its own thread), so it can read
+			// a timebase that is behind what the other one read and
+			// stored "earlier" in the same slice. In a real BeBox both
+			// timebases count the same bus clock; a read close behind
+			// the largest one read returns that, so a value one
+			// processor reads after another one's is never smaller.
+			u64					ObserveTimebase(u64 value, u64 window);
+			void				ForgetTimebase()
+									{ fTimebaseSeen.store(0); }
+
 			// lwarx/stwcx. reservations (32 byte granules) and the value
 			// lwarx loaded (threaded stwcx. compares and swaps it).
 			void				SetReservation(int cpu, u32 address,
@@ -161,6 +173,7 @@ private:
 			std::atomic<bool>	fReservationValid[kMaxCpus];
 			u32					fReservedValue[kMaxCpus];
 			std::atomic<int>	fActiveReservations;
+			std::atomic<u64>	fTimebaseSeen;
 			bool				fThreaded;
 			RecursiveSpinLock	fLock;
 			// odd while the page tables change (with fLock held)

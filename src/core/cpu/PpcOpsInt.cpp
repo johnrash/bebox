@@ -1086,7 +1086,7 @@ void
 Op_mftb(PpcCpu& c, u32 i)
 {
 	int spr = SprNumber(i);
-	u64 timebase = c.GetTimebase();
+	u64 timebase = c.ReadTimebase();
 	if (spr == SPR_TBL_READ)
 		G[RD] = (u32)timebase;
 	else if (spr == SPR_TBU_READ)

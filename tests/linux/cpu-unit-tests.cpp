@@ -218,6 +218,43 @@ ThreadedSmpTests(const std::string& dir)
 }
 
 
+// Two processors read the timebase in the same time slice, the one that
+// runs second at an earlier time: it must not read a smaller value than
+// the first one read (the first could have stored it). Timebases set far
+// apart stay apart.
+static void
+TimebaseTests()
+{
+	printf("== timebase read on two processors\n");
+	PhysBus bus;
+	PpcCpu::Config config0;
+	config0.index = 0;
+	config0.timebaseWindow = 100;
+	PpcCpu::Config config1 = config0;
+	config1.index = 1;
+	PpcCpu cpu0(bus, config0);
+	PpcCpu cpu1(bus, config1);
+	const u32 tick = config0.ticksPerTimebase;
+	cpu0.SetTimebase(0);
+	cpu1.SetTimebase(0);
+	cpu0.SetNow(1000 * tick);
+	cpu1.SetNow(960 * tick);
+	u64 first = cpu0.ReadTimebase();
+	u64 second = cpu1.ReadTimebase();
+	Expect(first == 1000, "the first read is the timebase");
+	Expect(second >= first, "a read behind the other one's is not smaller");
+	cpu1.SetNow(1050 * tick);
+	Expect(cpu1.ReadTimebase() == 1050, "a read ahead is the timebase");
+	Expect(cpu0.ReadTimebase() == 1050, "and the other one follows");
+	cpu0.SetNow(1100 * tick);
+	cpu1.SetNow(1100 * tick);
+	cpu1.SetTimebase(0x100000);
+	Expect(cpu1.ReadTimebase() == 0x100000, "a timebase set ahead");
+	Expect(cpu0.ReadTimebase() == 1100, "leaves the other one alone");
+	Expect(cpu1.GetTimebase() == 0x100000, "GetTimebase() is the register");
+}
+
+
 // An operand for the floating point tests: all exponents, single precision
 // values, small integers, values near the fast path's limits and the
 // range's ends, denormals, zeros, infinities and NaNs.
@@ -365,6 +402,7 @@ main(int argc, char** argv)
 	SmpTests(dir);
 	for (int i = 0; i < 5; i++)
 		ThreadedSmpTests(dir);
+	TimebaseTests();
 	FastArithmeticTests();
 	printf("%d checks, %d failures\n", sChecks, sFailures);
 	return sFailures == 0 ? 0 : 1;
