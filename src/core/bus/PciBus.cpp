@@ -62,8 +62,11 @@ PciDevice::ConfigWrite(u32 reg, u32 value, int size)
 		u32 r = (reg + i) & 0xff;
 		u8 byte = (u8)(value >> (8 * i));
 		if (r < 0x04 || (r >= 0x08 && r < 0x0c) || r == 0x0e || r == 0x3d
-			|| (r >= 0x2c && r < 0x30)) {
-			continue;	// read only: IDs, class, header type, pin
+			|| (r >= 0x2c && r < 0x34)) {
+			// Read only: IDs, class, header type, subsystem IDs, pin, and
+			// the expansion ROM base, which reads 0 because no emulated
+			// card has an option ROM (so sizing it finds none).
+			continue;
 		}
 		if (r == 0x06 || r == 0x07) {
 			fConfig[r] &= ~byte;	// status: write one to clear
