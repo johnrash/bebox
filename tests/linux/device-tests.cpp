@@ -1004,6 +1004,101 @@ TestDebugKeyRelease()
 }
 
 
+// PS/2 mouse packets: a move larger than 127 a direction goes out as
+// several packets, each delta within a signed byte (NetBSD's pms reads
+// them as such, ignoring the status byte's sign bits), in 3 or, once the
+// IntelliMouse rate sequence is set, 4 bytes; a command drops the movement
+// not sent yet, so its reply is the next byte.
+void
+TestMousePackets()
+{
+	Scheduler scheduler;
+	const u64 ticksPerSecond = 1000000;
+	u64 now = 0;
+	auto run = [&](u64 ticks) {
+		now += ticks;
+		scheduler.SetNow(now);
+		scheduler.RunDue(now);
+	};
+	Kbc8042 kbc(scheduler, ticksPerSecond);
+	auto read = [&]() {
+		std::vector<u8> bytes;
+		for (int i = 0; i < 400; i++) {
+			run(200);
+			if ((kbc.IoRead8(0x64) & 0x01) != 0)
+				bytes.push_back(kbc.IoRead8(0x60));
+		}
+		return bytes;
+	};
+	auto command = [&](u8 value) {
+		kbc.IoWrite8(0x64, 0xd4);
+		kbc.IoWrite8(0x60, value);
+	};
+	auto sum = [](const std::vector<u8>& bytes, size_t size, int& dx,
+			int& dy, bool& ok) {
+		dx = dy = 0;
+		ok = bytes.size() % size == 0;
+		for (size_t i = 0; ok && i < bytes.size(); i += size) {
+			int x = (s8)bytes[i + 1], y = (s8)bytes[i + 2];
+			ok = (bytes[i] & 0xc8) == 0x08 && x != -128 && y != -128
+				&& ((bytes[i] & 0x10) != 0) == (x < 0)
+				&& ((bytes[i] & 0x20) != 0) == (y < 0);
+			dx += x;
+			dy += y;
+		}
+	};
+	command(0xf4);
+	std::vector<u8> bytes = read();
+	Check(bytes.size() == 1 && bytes[0] == 0xfa, "mouse: enable");
+	kbc.MouseMoved(130, -200, 0, 0);
+	bytes = read();
+	int dx, dy;
+	bool ok;
+	sum(bytes, 3, dx, dy, ok);
+	Check(ok && bytes.size() == 6 && dx == 130 && dy == -200,
+		"mouse: a large move in packets of signed bytes");
+	kbc.MouseMoved(-1000, 3, 0, 1);
+	bytes = read();
+	sum(bytes, 3, dx, dy, ok);
+	Check(ok && bytes.size() == 8 * 3 && dx == -1000 && dy == 3
+			&& (bytes[0] & 7) == 1,
+		"mouse: a very large move");
+	for (u8 rate : { 200, 100, 80 }) {
+		command(0xf3);
+		command(rate);
+	}
+	command(0xf2);
+	bytes = read();
+	Check(bytes.size() == 8 && bytes[7] == 3, "mouse: IntelliMouse ID");
+	kbc.MouseMoved(5, 300, 1, 0);
+	bytes = read();
+	sum(bytes, 4, dx, dy, ok);
+	Check(ok && bytes.size() == 12 && dx == 5 && dy == 300
+			&& bytes[3] == 1 && bytes[7] == 0,
+		"mouse: 4-byte packets");
+	kbc.MouseMoved(100000, 0, 0, 0);
+	for (int i = 0; i < 3; i++)
+		kbc.MouseMoved(1, 1, 0, 0);
+	bytes = read();
+	Check(bytes.size() <= 256 && bytes.size() % 4 == 0,
+		"mouse: a flood queues whole packets only");
+	kbc.MouseMoved(50, 50, 0, 0);
+	kbc.MouseMoved(50, 50, 0, 0);
+	command(0xf5);
+	bytes = read();
+	Check(bytes.size() == 1 && bytes[0] == 0xfa,
+		"mouse: a command drops unsent movement");
+	command(0xf4);
+	kbc.MouseMoved(2, 0, 0, 0);
+	kbc.MouseMoved(2, 0, 0, 0);
+	command(0xff);
+	bytes = read();
+	Check(bytes.size() == 4 && bytes[0] == 0xfa && bytes[1] == 0xfa
+			&& bytes[2] == 0xaa && bytes[3] == 0x00,
+		"mouse: reset replies after dropped movement");
+}
+
+
 // The 1.1d7 nub's bank sizing (0xfff00570): the bank gets a 128 MB window
 // at 'base'; the row bit count (MCCR1) is the largest whose top row bit
 // does not alias the window's start, then the size halves while the top
@@ -1656,6 +1751,7 @@ main()
 	TestInterlace();
 	TestCdChange();
 	TestDebugKeyRelease();
+	TestMousePackets();
 	TestUartFifoTriggerIrq();
 	TestMemoryBanks();
 	TestThreadGovernor();
