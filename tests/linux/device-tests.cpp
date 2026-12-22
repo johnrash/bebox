@@ -315,6 +315,68 @@ TestS3Cursor()
 }
 
 
+// Interlaced modes: the CRTC counts the lines of one field, the memory
+// holds the whole frame (NetBSD's X picks 1024x768 interlaced when the
+// pixel clock limits rule out the progressive modes).
+void
+TestInterlace()
+{
+	S3Test t;
+	FrameCapture frame;
+	t.fCard.SetVideoSink(&frame);
+	t.Crtc(0x3a, 0x10);				// enhanced mode, 8 bpp
+	t.Crtc(0x01, 79);				// 640 / 8 - 1
+	t.Crtc(0x12, 239);				// 240 lines a field
+	t.Crtc(0x07, 0x00);
+	t.Crtc(0x13, 80);
+	t.fIo.Read(0x3da, 1);
+	t.fIo.Write(0x3c0, 0x20, 1);
+	t.fCard.RenderFrame();
+	Check(t.fCard.CurrentMode().height == 240, "S3: progressive, 240 lines");
+	t.Crtc(0x42, 0x20);				// interlaced
+	t.fCard.RenderFrame();
+	Check(t.fCard.CurrentMode().height == 480
+		&& frame.fPixels.size() >= (size_t)frame.fStride * 480,
+		"S3: interlaced, 480 lines");
+
+	Scheduler scheduler;
+	PhysBus bus;
+	IoSpace io;
+	CirrusGd5434 card(bus, io, scheduler, 264000000, 2 << 20);
+	card.SetVideoSink(&frame);
+	auto crtc = [&](u8 index, u8 value) {
+		io.Write(0x3d4, index, 1);
+		io.Write(0x3d5, value, 1);
+	};
+	crtc(0x01, 79);
+	crtc(0x12, 239);
+	crtc(0x07, 0x00);
+	crtc(0x13, 80);
+	io.Read(0x3da, 1);
+	io.Write(0x3c0, 0x20, 1);
+	io.Write(0x3c4, 0x06, 1);			// unlock the extensions
+	io.Write(0x3c5, 0x12, 1);
+	io.Write(0x3c4, 0x07, 1);			// extended 8 bpp
+	io.Write(0x3c5, 0x01, 1);
+	card.RenderFrame();
+	int progressive = card.CurrentMode().height;
+	crtc(0x1a, 0x01);				// interlaced
+	card.RenderFrame();
+	Check(card.CurrentMode().height == 2 * progressive,
+		"Cirrus: interlaced, twice the lines of a field");
+	crtc(0x1a, 0x00);
+	crtc(0x17, 0xc7);				// vertical counter: every second line
+	card.RenderFrame();
+	Check(card.CurrentMode().height == 2 * progressive,
+		"Cirrus: CR17 bit 2, the vertical registers count line pairs");
+	t.Crtc(0x42, 0x00);
+	t.Crtc(0x17, 0xe7);
+	t.fCard.RenderFrame();
+	Check(t.fCard.CurrentMode().height == 480,
+		"S3: CR17 bit 2, the vertical registers count line pairs");
+}
+
+
 
 
 // A frame passes on only the lines that changed: none when nothing did, a
@@ -1591,6 +1653,7 @@ main()
 	TestVgaTextRows();
 	TestChangedLines();
 	TestCirrusCursor();
+	TestInterlace();
 	TestCdChange();
 	TestDebugKeyRelease();
 	TestUartFifoTriggerIrq();

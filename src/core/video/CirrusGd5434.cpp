@@ -660,6 +660,10 @@ CirrusGd5434::ComputeMode(DisplayMode& mode)
 	mode.width = _StandardWidth();
 	mode.lineRepeat = _StandardLineRepeat();
 	mode.height = _StandardHeight() / mode.lineRepeat;
+	// interlaced (CR1A bit 0): the CRTC counts the lines of one field;
+	// memory holds the whole frame
+	if ((fCrtc[0x1a] & 0x01) != 0)
+		mode.height *= 2;
 	u32 start = (fCrtc[0x0c] << 8) | fCrtc[0x0d] | ((fCrtc[0x1b] & 1) << 16)
 		| ((fCrtc[0x1b] & 0x0c) << 15) | ((fCrtc[0x1d] & 0x80) << 12);
 	mode.start = start * 4;
