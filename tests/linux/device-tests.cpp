@@ -1442,6 +1442,39 @@ TestPicPoll()
 		"8259 poll: IRQ 1 once, then level 7");
 }
 
+// Polling a master whose request comes from the slave reads the cascade
+// line and leaves the slave's request for its own poll (NetBSD/powerpc
+// polls the master, then the slave: the PS/2 mouse is IRQ 12).
+void
+TestPicPollCascade()
+{
+	Pic8259 master("pic1");
+	Pic8259 slave("pic2");
+	master.SetSlave(&slave, 2);
+	slave.SetOutputCallback([&](bool level) { master.SetLine(2, level); });
+	const u8 icw[2][4] = { { 0x11, 0x00, 0x04, 0x01 },
+		{ 0x11, 0x08, 0x02, 0x01 } };
+	master.Write(0, icw[0][0]); master.Write(1, icw[0][1]);
+	master.Write(1, icw[0][2]); master.Write(1, icw[0][3]);
+	slave.Write(0, icw[1][0]); slave.Write(1, icw[1][1]);
+	slave.Write(1, icw[1][2]); slave.Write(1, icw[1][3]);
+	master.Write(1, 0xfb);		// cascade open
+	slave.Write(1, 0xef);		// IRQ 12 open
+	slave.SetLine(4, true);
+	master.Write(0, 0x0c);
+	u8 first = master.Read(0);
+	slave.Write(0, 0x0c);
+	u8 second = slave.Read(0);
+	Check(first == 0x82 && second == 0x84,
+		"8259 poll: IRQ 12 through the cascade reads 2, then 4 on the slave");
+	slave.Write(0, 0x64);		// specific EOI, IRQ 4
+	master.Write(0, 0x62);		// specific EOI, IRQ 2
+	slave.SetLine(4, false);
+	master.Write(0, 0x0c);
+	Check(master.Read(0) == 0x07 && master.Isr() == 0 && slave.Isr() == 0,
+		"8259 poll: nothing left after the EOIs");
+}
+
 void
 TestLogConfigure()
 {
@@ -1569,6 +1602,7 @@ main()
 	TestScsiSelectionTimeout();
 	TestScsiDiskGeometry();
 	TestPicPoll();
+	TestPicPollCascade();
 	TestPciNoOptionRom();
 	TestLogConfigure();
 	printf("%d failures\n", sFailures);
