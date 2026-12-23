@@ -12,7 +12,7 @@ resource app_version {
 	variety = B_APPV_FINAL,
 	internal = 0,
 	short_info = "BeBox",
-	long_info = "An emulator of the Be BeBox (Dual603-66 and Dual603e-133)."
+	long_info = "An emulator of the Be BeBox (Dual603-66, Dual603e-133 and Prototype-200)."
 };
 
 /* artwork/BeBox.hvif: the application icon, by zuMi (MIT License). */

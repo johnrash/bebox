@@ -152,10 +152,8 @@ Settings::_ReadProfile(const BMessage& archive)
 	int32 value;
 	bool flag;
 	BString string;
-	if (archive.FindInt32("model", &value) == B_OK) {
-		machine.model = value == 133 ? MachineConfig::kBeBox133
-			: value == 25 ? MachineConfig::kHobbit : MachineConfig::kBeBox66;
-	}
+	if (archive.FindInt32("model", &value) == B_OK)
+		machine.model = MachineConfig::ModelForMHz(value);
 	if (archive.FindInt32("ram", &value) == B_OK)
 		machine.ramMB = value;
 	if (archive.FindInt32("cpus", &value) == B_OK)
@@ -239,9 +237,7 @@ void
 Settings::_WriteProfile(BMessage& archive) const
 {
 	// the processors' clock (MHz)
-	archive.AddInt32("model",
-		machine.model == MachineConfig::kBeBox133 ? 133
-			: machine.model == MachineConfig::kHobbit ? 25 : 66);
+	archive.AddInt32("model", MachineConfig::MHzForModel(machine.model));
 	archive.AddInt32("ram", machine.ramMB);
 	archive.AddInt32("cpus", machine.cpuCount);
 	archive.AddInt32("board_revision", machine.boardRevision);

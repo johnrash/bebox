@@ -285,12 +285,11 @@ PrefsWindow::_MachinePage()
 	const MachineConfig& machine = fSettings.machine;
 	static const char* const kModels[] = { "Dual603-66 (2 \xc3\x97 PowerPC "
 		"603, 66 MHz)", "Dual603e-133 (2 \xc3\x97 PowerPC 603e, 133 MHz)",
+		"Prototype-200 (2 x PowerPC 603e 200 MHz)",
 		"Hobbit prototype (2 \xc3\x97 AT&T 92010, 25 MHz)" };
-	static const int32 kModelValues[] = { 66, 133, 25 };
-	BMenuField* model = _PopUp("Model:", kModels, kModelValues, 3,
-		machine.model == MachineConfig::kBeBox133 ? 133
-			: machine.model == MachineConfig::kHobbit ? 25 : 66, &fModel,
-		kMsgModel);
+	static const int32 kModelValues[] = { 66, 133, 200, 25 };
+	BMenuField* model = _PopUp("Model:", kModels, kModelValues, 4,
+		MachineConfig::MHzForModel(machine.model), &fModel, kMsgModel);
 	fMemory = new BPopUpMenu("");
 	BMenuField* memory = new BMenuField("Memory:", fMemory);
 	_UpdateMemoryMenu(machine.model == MachineConfig::kHobbit,
@@ -931,9 +930,7 @@ PrefsWindow::_Apply()
 {
 	MachineConfig& machine = fSettings.machine;
 	MachineConfig old = machine;
-	int32 model = _Selected(fModel);
-	machine.model = model == 133 ? MachineConfig::kBeBox133
-		: model == 25 ? MachineConfig::kHobbit : MachineConfig::kBeBox66;
+	machine.model = MachineConfig::ModelForMHz(_Selected(fModel));
 	BString hobbitKernel = fHobbitKernel->Text();
 	hobbitKernel.Trim();
 	machine.hobbitKernelPath = hobbitKernel.String();

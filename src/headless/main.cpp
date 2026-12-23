@@ -311,8 +311,9 @@ Usage()
 {
 	printf("usage: bebox-headless [options]\n"
 		"  --rom-dir DIR       directory with bootnub.rom and bootmain.rom\n"
-		"  --model 66|133|hobbit  BeBox model (default 66; hobbit: the\n"
-		"                      AT&T 92010 prototype)\n"
+		"  --model 66|133|200|hobbit  BeBox model (default 66; 200: the\n"
+		"                      200 MHz 603e prototype, hobbit: the AT&T\n"
+		"                      92010 prototype)\n"
 		"  --kernel FILE       Hobbit: start this kernel (an ELF file)\n"
 		"  --ram MB            memory size (default 32)\n"
 		"  --cpus N            processors (1 or 2)\n"
@@ -603,10 +604,7 @@ main(int argc, char** argv)
 		if (arg == "--rom-dir")
 			romDir = next();
 		else if (arg == "--model") {
-			const char* model = next();
-			config.model = strcmp(model, "133") == 0
-				? MachineConfig::kBeBox133 : strcmp(model, "hobbit") == 0
-				? MachineConfig::kHobbit : MachineConfig::kBeBox66;
+			config.model = MachineConfig::ModelForName(next());
 		} else if (arg == "--kernel")
 			config.hobbitKernelPath = next();
 		else if (arg == "--ram")

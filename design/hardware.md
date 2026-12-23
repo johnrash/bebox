@@ -19,12 +19,31 @@ from. Sources:
 |---|---|---|---|---|
 | Dual603-66 | 2x 603 at 66 MHz | 2:1 | 0x0003xxxx | 32 MB |
 | Dual603e-133 | 2x 603e at 133 MHz | 4:1 | 0x0006xxxx | 32 MB |
+| Prototype-200 | 2x 603e at 200 MHz | 6:1 | 0x0007xxxx | 32 MB |
 
 The processor and PCI bus run at 33 MHz; the time base and decrementer tick
 at a quarter of the bus clock. The 603e has HID1 with the PLL_CFG pins.
 RAM is 8-512 MB in SIMM pairs (see Memory). The motherboard revision is 5
 (128 KB boot flash) or 6 (512 KB); the I/O card revision is reported
 through the A/D converter (below).
+
+Prototype-200 was never sold. All that is known of it is what Guillaume
+Desmarets, who has one, wrote: about two were completed; the processors
+needed an extra core voltage (he supposes 2.5 V), made by a switching
+supply added in a corner of the board, and the layout of the CPU section
+was left as it was. The rest is inferred, not documented:
+
+- the bus stays at 33 MHz, so the PLL is at 6:1 (PLL_CFG 1101, HID1
+  0xd0000000), the highest ratio the 603e has (MPC603E7TEC, table 12);
+- the processor is a PID7v, the first 603e with a 2.5 V core (the PID6 of
+  the 133 MHz model runs at 3.3 V). Its PVR version is 7; revision 1.1
+  (0x00070101) is a guess;
+- everything else is the Dual603e-133.
+
+The R4.5 and R5 kernels know this processor: they print "PowerPC 603ev,
+revision 0x0101, at 199MHz, on 33MHz bus". DR8 is older and calls it
+"unknown", at 189 MHz (it also reads about 5% low on the other models), but
+runs. NetBSD/bebox reports a 603ev, revision 1.1 **(found)**.
 
 ## Physical memory map (both processors)
 
@@ -85,7 +104,7 @@ bank probed at an odd multiple of 128 MB writes over its own pattern at
 64 MB banks give 512 MB. A warm reset (0xfeedbabe at 0x3014) skips the
 tests and takes the banks recorded at 0x3028. The test takes 0.064 s per
 MB on the 66 MHz model (16 s for 256 MB, 32 s for 512 MB) and half that on
-the 133 MHz one; the boot ROM's key checks (below) come after it.
+the 133 MHz one (a third on the 200 MHz one); the boot ROM's key checks (below) come after it.
 
 The kernels reach RAM through BATs of at most 256 MB:
 
