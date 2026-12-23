@@ -4,7 +4,7 @@
  *
  * Command line (also delivered to a running instance):
  *   BeBox [--profile NAME]
- *         [--rom-dir DIR] [--boot-rom IMAGE] [--model 66|133] [--ram MB]
+ *         [--rom-dir DIR] [--boot-rom IMAGE] [--model 66|133|200|hobbit] [--ram MB]
  *         [--video s3|cirrus] [--net] [--net-forward SPEC] [--ide0 FILE]
  *         [--ide1 FILE] [--scsiN-disk FILE] [--scsiN-cd FILE]
  *         [--scsiN-share FOLDER]
@@ -70,11 +70,8 @@ public:
 			else if (strcmp(arg, "--boot-rom") == 0)
 				fSettings.bootRomImage = value;
 			else if (strcmp(arg, "--model") == 0) {
-				fSettings.machine.model = strcmp(value, "133") == 0
-					? bebox::MachineConfig::kBeBox133
-					: strcmp(value, "hobbit") == 0
-					? bebox::MachineConfig::kHobbit
-					: bebox::MachineConfig::kBeBox66;
+				fSettings.machine.model
+					= bebox::MachineConfig::ModelForName(value);
 			} else if (strcmp(arg, "--kernel") == 0)
 				fSettings.machine.hobbitKernelPath = value;
 			else if (strcmp(arg, "--ram") == 0)

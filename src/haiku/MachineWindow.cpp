@@ -753,6 +753,8 @@ MachineWindow::_UpdateStatus()
 			"%.0f%%, %.0f MIPS", fSettings.profile.String(),
 			fSettings.machine.model == bebox::MachineConfig::kBeBox133
 				? "BeBox Dual603e-133"
+				: fSettings.machine.model == bebox::MachineConfig::kBeBox200
+				? "BeBox Prototype-200"
 				: fSettings.machine.model == bebox::MachineConfig::kHobbit
 				? "Hobbit BeBox" : "BeBox Dual603-66",
 			(unsigned)fSettings.machine.ramMB, status.speedPercent,
@@ -1227,11 +1229,10 @@ MachineWindow::MessageReceived(BMessage* message)
 			// The boot menu: DR7/DR8 ROMs: any key; PR and later: left
 			// Shift, down when the ROM looks at the keyboard (about 6 s
 			// after power on with 32 MB; the memory test before takes
-			// 1/16 s per MB more at 66 MHz, half that at 133 MHz).
+			// 1/16 s per MB more at 66 MHz, less on the faster models).
 			const bebox::MachineConfig& config = fSettings.machine;
 			double memoryTest = config.ramMB > 32
-				? (config.ramMB - 32) / (config.model
-					== bebox::MachineConfig::kBeBox133 ? 32.0 : 16.0) : 0;
+				? config.MemoryTestSeconds(config.ramMB - 32) : 0;
 			_HoldKeyDuringBoot(0x12, 8 + memoryTest);
 			break;
 		}

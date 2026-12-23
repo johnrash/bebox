@@ -21,6 +21,7 @@ boot floppy.
 |---|---|---|
 | BeBox Dual603-66 | two PowerPC 603 at 66 MHz | 33 MHz |
 | BeBox Dual603e-133 | two PowerPC 603e at 133 MHz | 33 MHz |
+| Prototype-200 (never sold) | two PowerPC 603e at 200 MHz | 33 MHz |
 | Hobbit prototype (1993-94) | two AT&T 92010 (Hobbit) at 25 MHz | BeBus, 25 MHz |
 
 The window shows the emulated screen between the two front panel LED
@@ -206,7 +207,7 @@ the R4.5 boot ROM does not: it puts its heap at half the memory, which
 with 8 MB is right on top of its own code, so it crashes before loading
 anything. Boot R4.5 in 8 MB with the R3 boot ROM. The memory test at
 power on takes 2 s per 32 MB on the 66 MHz model (32 s with 512 MB) and
-half as long on the 133 MHz one.
+half as long on the 133 MHz one (a third on the 200 MHz prototype).
 
 ## Using it
 
@@ -236,7 +237,7 @@ half as long on the 133 MHz one.
   Monitor, and restart when it is sent again.
 - The two processors run on two host cores when both are busy
   (**Preferences > Advanced**, on by default): up to nearly twice as fast,
-  which the 133 MHz model needs on slower computers. While other programs
+  which the 133 and 200 MHz models need on slower computers. While other programs
   keep the computer's cores busy, two cores are slower than one (each
   processor keeps waiting for the other), so BeBox then runs both on one
   core and tries two again every few seconds. The status line shows the
@@ -343,7 +344,7 @@ action.
 ## Command line
 
 `BeBox [--profile NAME] [--rom-dir DIR] [--boot-rom IMAGE]
-[--model 66|133|hobbit] [--kernel FILE] [--ram MB] [--video s3|cirrus]
+[--model 66|133|200|hobbit] [--kernel FILE] [--ram MB] [--video s3|cirrus]
 [--scsiN-disk FILE]
 [--scsiN-cd FILE] [--scsiN-share FOLDER] [--ide0 FILE] [--floppy FILE]
 [--net] [--net-forward SPEC] [--power-on] [--log CATEGORY=LEVEL]` sets up

@@ -15,9 +15,40 @@ struct MachineConfig {
 	enum Model {
 		kBeBox66,		// two PowerPC 603 at 66 MHz
 		kBeBox133,		// two PowerPC 603e at 133 MHz
+		kBeBox200,		// the prototype: two PowerPC 603e at 200 MHz
 		kHobbit			// the 1993/94 prototype: two AT&T 92010 (Hobbit)
 						// at 25 MHz (HobbitMachine)
 	};
+
+	// The processors' clock in MHz names the model in the settings and on
+	// the command line.
+	static Model ModelForMHz(int mhz)
+	{
+		return mhz == 133 ? kBeBox133 : mhz == 200 ? kBeBox200
+			: mhz == 25 ? kHobbit : kBeBox66;
+	}
+	static int MHzForModel(Model model)
+	{
+		return model == kBeBox133 ? 133 : model == kBeBox200 ? 200
+			: model == kHobbit ? 25 : 66;
+	}
+	// "66", "133", "200" or "hobbit"
+	static Model ModelForName(const std::string& name)
+	{
+		return name == "133" ? kBeBox133 : name == "200" ? kBeBox200
+			: name == "hobbit" ? kHobbit : kBeBox66;
+	}
+	// BeBox: processor clocks per bus clock (the PLL).
+	u32 ClockMultiplier() const
+	{
+		return model == kBeBox133 ? 4 : model == kBeBox200 ? 6 : 2;
+	}
+	// BeBox: how long the boot nub's memory test takes (0.064 s per MB at
+	// 66 MHz; it scales with the processors' clock).
+	double MemoryTestSeconds(u32 megabytes) const
+	{
+		return megabytes * 0.128 / ClockMultiplier();
+	}
 
 	Model			model = kBeBox66;
 	u32				ramMB = 32;			// 8-512, banks of 8-64 MB (SIMM pairs)

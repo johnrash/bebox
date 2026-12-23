@@ -4,7 +4,9 @@
  *
  * Time is counted in machine ticks, 8 per bus clock (264 MHz with the
  * 33 MHz bus): a 66 MHz CPU cycle is 4 ticks, a 133 MHz cycle 2 ticks, a
- * timebase/decrementer tick (bus / 4) is 32 ticks.
+ * timebase/decrementer tick (bus / 4) is 32 ticks. The 200 MHz model
+ * (6 CPU cycles per bus clock) has 12 ticks per bus clock: a CPU cycle is
+ * 2 ticks, a timebase tick 48.
  *
  * All methods run on the emulation thread.
  */
@@ -52,7 +54,6 @@ class Uart16550;
 
 class BeBoxMachine : public Machine {
 public:
-	static const int kTicksPerBusCycle = 8;
 	static const int kSerialPorts = 4;		// serial1-4 (midi1/2 extra)
 	// F1 held at most this long after the memory test
 	static constexpr double kDebugKeyMaxSeconds = 8;
@@ -151,6 +152,7 @@ private:
 
 			MachineConfig		fConfig;
 			bool				fSaveAll;		// next save: even if clean
+			u32					fTicksPerBusCycle;
 			u64					fTicksPerSecond;
 			u64					fQuantum;
 			u64					fNow;

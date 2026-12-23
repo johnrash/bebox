@@ -105,7 +105,9 @@ BeBoxMachine::BeBoxMachine(const MachineConfig& config)
 	fNow(0),
 	fPowerOnRequested(false)
 {
-	fTicksPerSecond = (u64)config.busHz * kTicksPerBusCycle;
+	// a whole number of ticks per processor cycle
+	fTicksPerBusCycle = config.model == MachineConfig::kBeBox200 ? 12 : 8;
+	fTicksPerSecond = (u64)config.busHz * fTicksPerBusCycle;
 	fQuantum = (u64)config.quantumUs * fTicksPerSecond / 1000000;
 	if (fQuantum == 0)
 		fQuantum = 1;
@@ -347,18 +349,21 @@ BeBoxMachine::Init(std::string& error)
 	_LoadNvram();
 
 	// Processors
-	bool is133 = fConfig.model == MachineConfig::kBeBox133;
-	u32 ticksPerCycle = is133 ? 2 : 4;
+	bool is603e = fConfig.model != MachineConfig::kBeBox66;
+	bool is200 = fConfig.model == MachineConfig::kBeBox200;
+	u32 ticksPerCycle = fTicksPerBusCycle / fConfig.ClockMultiplier();
 	for (int i = 0; i < std::max(1, std::min(2, fConfig.cpuCount)); i++) {
 		PpcCpu::Config cpuConfig;
-		cpuConfig.model = is133 ? PpcCpu::kPpc603e : PpcCpu::kPpc603;
+		cpuConfig.model = is603e ? PpcCpu::kPpc603e : PpcCpu::kPpc603;
 		cpuConfig.pvr = fConfig.pvr != 0 ? fConfig.pvr
-			: is133 ? 0x00060400 : 0x00030100;
-		cpuConfig.hid1 = 0xa0000000;	// 603e PLL_CFG for 4:1
+			: is200 ? 0x00070101		// PID7v, the 2.5 V 603e
+			: is603e ? 0x00060400 : 0x00030100;
+		// 603e PLL_CFG for 6:1 or 4:1
+		cpuConfig.hid1 = is200 ? 0xd0000000 : 0xa0000000;
 		cpuConfig.index = i;
 		cpuConfig.ticksPerInstruction = std::max<u32>(1,
 			ticksPerCycle * fConfig.cpiPercent / 100);
-		cpuConfig.ticksPerTimebase = 4 * kTicksPerBusCycle;
+		cpuConfig.ticksPerTimebase = 4 * fTicksPerBusCycle;
 		// A processor runs up to a time slice behind the other.
 		if (fConfig.cpuCount > 1)
 			cpuConfig.timebaseWindow = (u32)std::max<u64>(1,
@@ -732,7 +737,7 @@ BeBoxMachine::_CheckKernelEntry()
 
 
 // The boot ROM looks for F1 after the memory test (0.064 s per MB at
-// 66 MHz, half that at 133 MHz) and its keyboard setup, and starts writing
+// 66 MHz, less with faster processors) and its keyboard setup, and starts writing
 // to serial 4 as soon as it has seen it: 13 ms (1.1d7) to 1.8 s (R3) after
 // the setup. The R3 and R4.5 ROMs load kernel_joe_alt instead of the
 // kernel when F1 is still down as they load it, and a typematic repeat that
@@ -745,8 +750,7 @@ void
 BeBoxMachine::HoldDebugOutputKey()
 {
 	static const u32 kKeyF1 = 0x05;
-	double memoryTest = fConfig.ramMB * (fConfig.model
-		== MachineConfig::kBeBox133 ? 0.032 : 0.064);
+	double memoryTest = fConfig.MemoryTestSeconds(fConfig.ramMB);
 	fKeyboard->HoldKeyUntranslated(kKeyF1,
 		(u64)((kDebugKeyMaxSeconds + memoryTest) * fTicksPerSecond));
 	fDebugKeyHeld = true;
@@ -893,7 +897,7 @@ BeBoxMachine::InstructionCount() const
 double
 BeBoxMachine::NominalInstructionTicks() const
 {
-	double ticksPerCycle = fConfig.model == MachineConfig::kBeBox133 ? 2 : 4;
+	double ticksPerCycle = fTicksPerBusCycle / fConfig.ClockMultiplier();
 	return std::max(1.0, ticksPerCycle * fConfig.cpiPercent / 100.0);
 }
 
