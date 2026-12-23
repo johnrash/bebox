@@ -182,7 +182,19 @@ Pic8259::Read(int a0)
 		int line = _HighestRequest();
 		if (line < 0)
 			return 0x07;
-		Acknowledge();
+		// A poll acknowledges this controller only: no INTA cycle goes
+		// to a slave on the cascade line, which keeps its request until
+		// software polls it too (NetBSD reads 2 here, then polls the
+		// slave; acknowledging the slave now left it with nothing, so
+		// IRQ 12 read as the spurious 15 and the PS/2 mouse never worked).
+		u8 bit = 1 << line;
+		if ((fLevelMask & bit) == 0)
+			fIrr &= ~bit;
+		if (!fAutoEoi)
+			fIsr |= bit;
+		else if (fRotateOnAutoEoi)
+			fPriorityBase = (line + 1) & 7;
+		_Update();
 		return 0x80 | line;
 	}
 	if (a0 != 0)

@@ -454,7 +454,13 @@ S3Vision864::ComputeMode(DisplayMode& mode)
 	int lines = fCrtc[0x12] | ((fCrtc[7] & 0x02) << 7)
 		| ((fCrtc[7] & 0x40) << 3) | ((fCrtc[0x5e] & 0x02) << 9);
 	mode.lineRepeat = _StandardLineRepeat();
+	if ((fCrtc[0x17] & 0x04) != 0)	// vertical registers count line pairs
+		lines = lines * 2 + 1;
 	mode.height = (lines + 1) / mode.lineRepeat;
+	// interlaced (CR42 bit 5): the CRTC counts the lines of one field;
+	// memory holds the whole frame
+	if ((fCrtc[0x42] & 0x20) != 0)
+		mode.height *= 2;
 	u32 start = (fCrtc[0x0c] << 8) | fCrtc[0x0d];
 	if ((fCrtc[0x69] & 0x1f) != 0)
 		start |= (fCrtc[0x69] & 0x1f) << 16;

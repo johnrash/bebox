@@ -359,6 +359,10 @@ BeBoxMachine::Init(std::string& error)
 		cpuConfig.ticksPerInstruction = std::max<u32>(1,
 			ticksPerCycle * fConfig.cpiPercent / 100);
 		cpuConfig.ticksPerTimebase = 4 * kTicksPerBusCycle;
+		// A processor runs up to a time slice behind the other.
+		if (fConfig.cpuCount > 1)
+			cpuConfig.timebaseWindow = (u32)std::max<u64>(1,
+				4 * fQuantum / cpuConfig.ticksPerTimebase);
 		fCpus.emplace_back(new PpcCpu(*fBus, cpuConfig));
 	}
 	fBoard->AttachCpus(fCpus[0].get(), fCpus.size() > 1 ? fCpus[1].get()

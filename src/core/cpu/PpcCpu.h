@@ -115,6 +115,10 @@ public:
 		int		index = 0;			// bus initiator number
 		u32		ticksPerInstruction = 2;
 		u32		ticksPerTimebase = 32;
+		// With two processors: how far behind the largest timebase
+		// either one read a read may be and still return that (see
+		// PhysBus::ObserveTimebase()); 0 for one processor.
+		u32		timebaseWindow = 0;
 	};
 
 	// EA bits 4-14 tag a TLB entry besides the VSID: bits 15-19 select
@@ -200,6 +204,8 @@ public:
 			u32					GetFpscr() const { return fFpscr; }
 			void				SetFpscr(u32 value);
 			u64					GetTimebase() const;
+			// The timebase as the program reads it (mftb, mfspr).
+			u64					ReadTimebase() const;
 			void				SetTimebase(u64 value);
 			u32					GetDec() const;
 			void				SetDec(u32 value);

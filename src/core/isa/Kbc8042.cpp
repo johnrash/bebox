@@ -156,7 +156,7 @@ Kbc8042::_Queue(u8 value, bool aux, bool device)
 {
 	if (fQueue.size() > 256)
 		return;
-	fQueue.push_back(Byte{ value, aux, device });
+	fQueue.push_back(Byte{ value, aux, device, false });
 	if ((fStatus & kStatusOutputFull) == 0 && !fDeliveryTimer->IsArmed())
 		fDeliveryTimer->ArmIn(fTicksPerSecond / 10000);	// 100 us
 }
@@ -458,6 +458,14 @@ Kbc8042::_MouseCommand(u8 value)
 		_Queue(value, true);
 		return;
 	}
+	// A mouse stops streaming when it gets a command: the movement data it
+	// had not sent yet is gone, and the reply comes next.
+	for (auto it = fQueue.begin(); it != fQueue.end();) {
+		if (it->motion)
+			it = fQueue.erase(it);
+		else
+			++it;
+	}
 	u8 pending = fMousePendingCommand;
 	if (pending != 0) {
 		fMousePendingCommand = 0;
@@ -670,21 +678,29 @@ Kbc8042::MouseMoved(int dx, int dy, int dz, u8 buttons)
 	// Do not let a fast mouse flood the queue.
 	if (fQueue.size() > 64)
 		return;
-	while (true) {
-		int x = dx < -255 ? -255 : dx > 255 ? 255 : dx;
-		int y = dy < -255 ? -255 : dy > 255 ? 255 : dy;
+	// Packets carry at most 127 a direction: the status byte's sign bits
+	// extend the deltas to 9 bits, but drivers such as NetBSD's pms read
+	// each delta byte as a signed 8-bit number, so a larger move would
+	// come out reversed. Only whole packets go in the queue.
+	size_t packetSize = fMouseId == 3 ? 4 : 3;
+	while (fQueue.size() + packetSize <= 256) {
+		int x = dx < -127 ? -127 : dx > 127 ? 127 : dx;
+		int y = dy < -127 ? -127 : dy > 127 ? 127 : dy;
 		u8 status = 0x08 | (buttons & 7);
 		if (x < 0)
 			status |= 0x10;
 		if (y < 0)
 			status |= 0x20;
-		_Queue(status, true);
-		_Queue((u8)x, true);
-		_Queue((u8)y, true);
+		u8 packet[4] = { status, (u8)x, (u8)y, 0 };
 		if (fMouseId == 3) {
 			int z = dz < -8 ? -8 : dz > 7 ? 7 : dz;
-			_Queue((u8)z, true);
+			packet[3] = (u8)z;
 		}
+		for (size_t i = 0; i < packetSize; i++) {
+			fQueue.push_back(Byte{ packet[i], true, true, true });
+		}
+		if ((fStatus & kStatusOutputFull) == 0 && !fDeliveryTimer->IsArmed())
+			fDeliveryTimer->ArmIn(fTicksPerSecond / 10000);	// 100 us
 		dx -= x;
 		dy -= y;
 		dz = 0;

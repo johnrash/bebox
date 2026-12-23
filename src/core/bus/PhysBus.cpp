@@ -13,6 +13,7 @@ namespace bebox {
 PhysBus::PhysBus()
 	:
 	fActiveReservations(0),
+	fTimebaseSeen(0),
 	fThreaded(false),
 	fMapSequence(0),
 	fUnclaimedCount(0)
@@ -344,6 +345,19 @@ PhysBus::DmaWrite(u32 address, const void* buffer, u32 length)
 		address += chunk;
 		length -= chunk;
 	}
+}
+
+
+u64
+PhysBus::ObserveTimebase(u64 value, u64 window)
+{
+	u64 seen = fTimebaseSeen.load(std::memory_order_relaxed);
+	while (value > seen) {
+		if (fTimebaseSeen.compare_exchange_weak(seen, value))
+			return value;
+	}
+	// Further behind, the timebases were set apart: leave them so.
+	return seen - value <= window ? seen : value;
 }
 
 

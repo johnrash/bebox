@@ -429,6 +429,10 @@ VgaCore::_StandardHeight() const
 {
 	int lines = fCrtc[0x12] | ((fCrtc[7] & 0x02) << 7)
 		| ((fCrtc[7] & 0x40) << 3);
+	// CR17 bit 2: the vertical counter advances every second line, so
+	// the vertical registers count line pairs (modes over 1024 lines)
+	if ((fCrtc[0x17] & 0x04) != 0)
+		return (lines + 1) * 2;
 	return lines + 1;
 }
 

@@ -51,6 +51,7 @@ public:
 
 private:
 			u64					_CharacterTicks() const;
+			bool				_RxTriggered() const;
 			void				_UpdateIrq();
 			void				_StartTransmitter();
 			void				_TransmitDone();

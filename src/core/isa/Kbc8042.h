@@ -72,6 +72,7 @@ private:
 		u8 value;
 		bool aux;
 		bool device;	// from the keyboard or mouse (interrupts)
+		bool motion;	// part of a mouse movement packet
 	};
 
 			void				_Queue(u8 value, bool aux, bool device = true);

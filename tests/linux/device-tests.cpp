@@ -27,6 +27,9 @@
 #include "core/isa/Ne2000.h"
 #include "core/isa/Rtc146818.h"
 #include "core/isa/Uart16550.h"
+#include "core/host/SerialBackend.h"
+
+#include <deque>
 #include "core/pci/Ncr53c810.h"
 #include "core/pci/ScsiDevice.h"
 #include "core/storage/CdImage.h"
@@ -309,6 +312,68 @@ TestS3Cursor()
 	r.fCard.RenderFrame();
 	Check(frame.Pixel(20, 10) == 0xffffff && frame.Pixel(21, 10) == 0
 		&& frame.Pixel(19, 10) == 0, "cursor pattern in 32 bpp: half pixels");
+}
+
+
+// Interlaced modes: the CRTC counts the lines of one field, the memory
+// holds the whole frame (NetBSD's X picks 1024x768 interlaced when the
+// pixel clock limits rule out the progressive modes).
+void
+TestInterlace()
+{
+	S3Test t;
+	FrameCapture frame;
+	t.fCard.SetVideoSink(&frame);
+	t.Crtc(0x3a, 0x10);				// enhanced mode, 8 bpp
+	t.Crtc(0x01, 79);				// 640 / 8 - 1
+	t.Crtc(0x12, 239);				// 240 lines a field
+	t.Crtc(0x07, 0x00);
+	t.Crtc(0x13, 80);
+	t.fIo.Read(0x3da, 1);
+	t.fIo.Write(0x3c0, 0x20, 1);
+	t.fCard.RenderFrame();
+	Check(t.fCard.CurrentMode().height == 240, "S3: progressive, 240 lines");
+	t.Crtc(0x42, 0x20);				// interlaced
+	t.fCard.RenderFrame();
+	Check(t.fCard.CurrentMode().height == 480
+		&& frame.fPixels.size() >= (size_t)frame.fStride * 480,
+		"S3: interlaced, 480 lines");
+
+	Scheduler scheduler;
+	PhysBus bus;
+	IoSpace io;
+	CirrusGd5434 card(bus, io, scheduler, 264000000, 2 << 20);
+	card.SetVideoSink(&frame);
+	auto crtc = [&](u8 index, u8 value) {
+		io.Write(0x3d4, index, 1);
+		io.Write(0x3d5, value, 1);
+	};
+	crtc(0x01, 79);
+	crtc(0x12, 239);
+	crtc(0x07, 0x00);
+	crtc(0x13, 80);
+	io.Read(0x3da, 1);
+	io.Write(0x3c0, 0x20, 1);
+	io.Write(0x3c4, 0x06, 1);			// unlock the extensions
+	io.Write(0x3c5, 0x12, 1);
+	io.Write(0x3c4, 0x07, 1);			// extended 8 bpp
+	io.Write(0x3c5, 0x01, 1);
+	card.RenderFrame();
+	int progressive = card.CurrentMode().height;
+	crtc(0x1a, 0x01);				// interlaced
+	card.RenderFrame();
+	Check(card.CurrentMode().height == 2 * progressive,
+		"Cirrus: interlaced, twice the lines of a field");
+	crtc(0x1a, 0x00);
+	crtc(0x17, 0xc7);				// vertical counter: every second line
+	card.RenderFrame();
+	Check(card.CurrentMode().height == 2 * progressive,
+		"Cirrus: CR17 bit 2, the vertical registers count line pairs");
+	t.Crtc(0x42, 0x00);
+	t.Crtc(0x17, 0xe7);
+	t.fCard.RenderFrame();
+	Check(t.fCard.CurrentMode().height == 480,
+		"S3: CR17 bit 2, the vertical registers count line pairs");
 }
 
 
@@ -786,6 +851,77 @@ TestCdChange()
 }
 
 
+// A byte below the FIFO trigger level raises the IRQ only with the
+// character timeout, when IIR reports it (NetBSD's com driver sets an
+// 8-byte trigger and found IIR "none" on an earlier IRQ, which left no
+// edge on the ISA line for the timeout: typed input was lost).
+void
+TestUartFifoTriggerIrq()
+{
+	struct OneByte : SerialBackend {
+		std::deque<u8> input;
+		void Transmit(u8) override {}
+		int Receive() override
+		{
+			if (input.empty())
+				return -1;
+			u8 byte = input.front();
+			input.pop_front();
+			return byte;
+		}
+	} backend;
+	Scheduler scheduler;
+	const u64 ticksPerSecond = 1000000;
+	u64 now = 0;
+	auto run = [&](u64 ticks) {
+		now += ticks;
+		scheduler.SetNow(now);
+		scheduler.RunDue(now);
+	};
+	Uart16550 uart("serial1", 0x3f8, 1843200, scheduler, ticksPerSecond,
+		true);
+	bool irq = false;
+	int edges = 0;
+	uart.SetIrqCallback([&](bool level) {
+		if (level && !irq)
+			edges++;
+		irq = level;
+	});
+	uart.SetBackend(&backend);
+	uart.IoWrite8(0x3fb, 0x80);		// DLAB: 115200 baud
+	uart.IoWrite8(0x3f8, 1);
+	uart.IoWrite8(0x3f9, 0);
+	uart.IoWrite8(0x3fb, 0x03);
+	uart.IoWrite8(0x3fc, 0x0b);		// DTR, RTS, OUT2
+	uart.IoWrite8(0x3fa, 0x81);		// FIFO on, trigger 8
+	uart.IoWrite8(0x3f9, 0x01);		// IER: received data
+	run(1000);
+	Check(!irq && uart.IoRead8(0x3fa) == 0xc1, "uart fifo: idle");
+	backend.input.push_back('\r');
+	u64 waited = 0;
+	while ((uart.IoRead8(0x3fd) & 0x01) == 0 && waited < 10000) {
+		run(10);
+		waited += 10;
+	}
+	Check(!irq && uart.IoRead8(0x3fa) == 0xc1,
+		"uart fifo: no IRQ below the trigger level before the timeout");
+	run(2000);		// 4 character times at 115200 baud: 0.35 ms
+	Check(irq && edges == 1 && uart.IoRead8(0x3fa) == 0xcc,
+		"uart fifo: character timeout raises the IRQ");
+	Check(uart.IoRead8(0x3f8) == '\r' && !irq
+			&& uart.IoRead8(0x3fa) == 0xc1,
+		"uart fifo: reading the byte clears the timeout");
+	for (int i = 0; i < 8; i++)
+		backend.input.push_back('a' + i);
+	waited = 0;
+	while (!irq && waited < 10000) {	// 87 us per byte once arriving
+		run(10);
+		waited += 10;
+	}
+	Check(irq && edges == 2 && uart.IoRead8(0x3fa) == 0xc4,
+		"uart fifo: trigger level raises the IRQ");
+}
+
 // F1 held for the boot ROM's debug output (BeBoxMachine::HoldDebugOutputKey)
 // goes down once the ROM turns scan code translation off and up as soon as
 // serial 4 sends a byte: the UART reports the bytes it sends (not those
@@ -865,6 +1001,101 @@ TestDebugKeyRelease()
 	bytes = read();
 	Check(bytes.size() == 2 && bytes[0] == 0xf0 && bytes[1] == 0x05,
 		"debug key: then up");
+}
+
+
+// PS/2 mouse packets: a move larger than 127 a direction goes out as
+// several packets, each delta within a signed byte (NetBSD's pms reads
+// them as such, ignoring the status byte's sign bits), in 3 or, once the
+// IntelliMouse rate sequence is set, 4 bytes; a command drops the movement
+// not sent yet, so its reply is the next byte.
+void
+TestMousePackets()
+{
+	Scheduler scheduler;
+	const u64 ticksPerSecond = 1000000;
+	u64 now = 0;
+	auto run = [&](u64 ticks) {
+		now += ticks;
+		scheduler.SetNow(now);
+		scheduler.RunDue(now);
+	};
+	Kbc8042 kbc(scheduler, ticksPerSecond);
+	auto read = [&]() {
+		std::vector<u8> bytes;
+		for (int i = 0; i < 400; i++) {
+			run(200);
+			if ((kbc.IoRead8(0x64) & 0x01) != 0)
+				bytes.push_back(kbc.IoRead8(0x60));
+		}
+		return bytes;
+	};
+	auto command = [&](u8 value) {
+		kbc.IoWrite8(0x64, 0xd4);
+		kbc.IoWrite8(0x60, value);
+	};
+	auto sum = [](const std::vector<u8>& bytes, size_t size, int& dx,
+			int& dy, bool& ok) {
+		dx = dy = 0;
+		ok = bytes.size() % size == 0;
+		for (size_t i = 0; ok && i < bytes.size(); i += size) {
+			int x = (s8)bytes[i + 1], y = (s8)bytes[i + 2];
+			ok = (bytes[i] & 0xc8) == 0x08 && x != -128 && y != -128
+				&& ((bytes[i] & 0x10) != 0) == (x < 0)
+				&& ((bytes[i] & 0x20) != 0) == (y < 0);
+			dx += x;
+			dy += y;
+		}
+	};
+	command(0xf4);
+	std::vector<u8> bytes = read();
+	Check(bytes.size() == 1 && bytes[0] == 0xfa, "mouse: enable");
+	kbc.MouseMoved(130, -200, 0, 0);
+	bytes = read();
+	int dx, dy;
+	bool ok;
+	sum(bytes, 3, dx, dy, ok);
+	Check(ok && bytes.size() == 6 && dx == 130 && dy == -200,
+		"mouse: a large move in packets of signed bytes");
+	kbc.MouseMoved(-1000, 3, 0, 1);
+	bytes = read();
+	sum(bytes, 3, dx, dy, ok);
+	Check(ok && bytes.size() == 8 * 3 && dx == -1000 && dy == 3
+			&& (bytes[0] & 7) == 1,
+		"mouse: a very large move");
+	for (u8 rate : { 200, 100, 80 }) {
+		command(0xf3);
+		command(rate);
+	}
+	command(0xf2);
+	bytes = read();
+	Check(bytes.size() == 8 && bytes[7] == 3, "mouse: IntelliMouse ID");
+	kbc.MouseMoved(5, 300, 1, 0);
+	bytes = read();
+	sum(bytes, 4, dx, dy, ok);
+	Check(ok && bytes.size() == 12 && dx == 5 && dy == 300
+			&& bytes[3] == 1 && bytes[7] == 0,
+		"mouse: 4-byte packets");
+	kbc.MouseMoved(100000, 0, 0, 0);
+	for (int i = 0; i < 3; i++)
+		kbc.MouseMoved(1, 1, 0, 0);
+	bytes = read();
+	Check(bytes.size() <= 256 && bytes.size() % 4 == 0,
+		"mouse: a flood queues whole packets only");
+	kbc.MouseMoved(50, 50, 0, 0);
+	kbc.MouseMoved(50, 50, 0, 0);
+	command(0xf5);
+	bytes = read();
+	Check(bytes.size() == 1 && bytes[0] == 0xfa,
+		"mouse: a command drops unsent movement");
+	command(0xf4);
+	kbc.MouseMoved(2, 0, 0, 0);
+	kbc.MouseMoved(2, 0, 0, 0);
+	command(0xff);
+	bytes = read();
+	Check(bytes.size() == 4 && bytes[0] == 0xfa && bytes[1] == 0xfa
+			&& bytes[2] == 0xaa && bytes[3] == 0x00,
+		"mouse: reset replies after dropped movement");
 }
 
 
@@ -1368,6 +1599,39 @@ TestPicPoll()
 		"8259 poll: IRQ 1 once, then level 7");
 }
 
+// Polling a master whose request comes from the slave reads the cascade
+// line and leaves the slave's request for its own poll (NetBSD/powerpc
+// polls the master, then the slave: the PS/2 mouse is IRQ 12).
+void
+TestPicPollCascade()
+{
+	Pic8259 master("pic1");
+	Pic8259 slave("pic2");
+	master.SetSlave(&slave, 2);
+	slave.SetOutputCallback([&](bool level) { master.SetLine(2, level); });
+	const u8 icw[2][4] = { { 0x11, 0x00, 0x04, 0x01 },
+		{ 0x11, 0x08, 0x02, 0x01 } };
+	master.Write(0, icw[0][0]); master.Write(1, icw[0][1]);
+	master.Write(1, icw[0][2]); master.Write(1, icw[0][3]);
+	slave.Write(0, icw[1][0]); slave.Write(1, icw[1][1]);
+	slave.Write(1, icw[1][2]); slave.Write(1, icw[1][3]);
+	master.Write(1, 0xfb);		// cascade open
+	slave.Write(1, 0xef);		// IRQ 12 open
+	slave.SetLine(4, true);
+	master.Write(0, 0x0c);
+	u8 first = master.Read(0);
+	slave.Write(0, 0x0c);
+	u8 second = slave.Read(0);
+	Check(first == 0x82 && second == 0x84,
+		"8259 poll: IRQ 12 through the cascade reads 2, then 4 on the slave");
+	slave.Write(0, 0x64);		// specific EOI, IRQ 4
+	master.Write(0, 0x62);		// specific EOI, IRQ 2
+	slave.SetLine(4, false);
+	master.Write(0, 0x0c);
+	Check(master.Read(0) == 0x07 && master.Isr() == 0 && slave.Isr() == 0,
+		"8259 poll: nothing left after the EOIs");
+}
+
 void
 TestLogConfigure()
 {
@@ -1484,8 +1748,11 @@ main()
 	TestVgaTextRows();
 	TestChangedLines();
 	TestCirrusCursor();
+	TestInterlace();
 	TestCdChange();
 	TestDebugKeyRelease();
+	TestMousePackets();
+	TestUartFifoTriggerIrq();
 	TestMemoryBanks();
 	TestThreadGovernor();
 	TestTimerDestroyed();
@@ -1494,6 +1761,7 @@ main()
 	TestScsiSelectionTimeout();
 	TestScsiDiskGeometry();
 	TestPicPoll();
+	TestPicPollCascade();
 	TestPciNoOptionRom();
 	TestLogConfigure();
 	printf("%d failures\n", sFailures);
