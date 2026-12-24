@@ -644,8 +644,17 @@ AtaDisk::Command(IdeTaskFile& task, u8 command)
 		case 0x1b: case 0x1c: case 0x1d: case 0x1e: case 0x1f:
 		case 0xef: case 0xe0: case 0xe1: case 0xe2: case 0xe3: case 0x94:
 		case 0x95: case 0x96: case 0x97: case 0xe7: case 0xea:
-			if (command == 0xe7 || command == 0xea)
-				fImage->Flush();
+			// FLUSH CACHE (EXT): aborted when the image's writes cannot
+			// be made to last
+			if ((command == 0xe7 || command == 0xea) && !fImage->Flush()) {
+				BB_LOG(kLogStorage, kLogError, "cannot flush the disk image "
+					"%s to the disk: BeOS gets a write error",
+					fImage->Path().c_str());
+				task.error = kIdeErrorAbort;
+				fController->CompleteCommand(kIdeStatusReady
+					| kIdeStatusError, true, fController->Ticks(20));
+				return;
+			}
 			fController->CompleteCommand(kIdeStatusReady
 				| kIdeStatusSeekComplete, true, fController->Ticks(20));
 			return;

@@ -22,6 +22,7 @@
 #include "core/host/VideoSink.h"
 #include "core/isa/Dma8237.h"
 #include "core/isa/Fdc82077.h"
+#include "core/isa/IdeController.h"
 #include "core/isa/JoystickAdc.h"
 #include "core/isa/Kbc8042.h"
 #include "core/isa/Pic8259.h"
@@ -45,6 +46,7 @@
 #include <cstring>
 #include <ctime>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include <unistd.h>
@@ -1253,8 +1255,10 @@ public:
 		{ return !failing; }
 	virtual std::string Path() const { return "/failing.img"; }
 	virtual const char* Format() const { return "raw"; }
+	virtual bool Flush() { flushes++; return !failing; }
 
 	bool failing = true;
+	int flushes = 0;
 };
 
 
@@ -1307,6 +1311,84 @@ TestDiskWriteErrors()
 	Check(works && sStorageErrors.size() == 2,
 		"disk write errors: logged again after a write worked");
 	Log::SetSink(nullptr, nullptr);
+}
+
+
+// FLUSH CACHE and FLUSH CACHE EXT flush the ATA disk's image; a flush
+// that fails ends the command with an error (aborted).
+void
+TestAtaFlush()
+{
+	Scheduler scheduler;
+	u64 now = 0;
+	IdeController ide(scheduler, 1000);
+	FailingImage* image = new FailingImage;
+	image->failing = false;
+	ide.AttachDevice(0, std::unique_ptr<IdeDevice>(
+		new AtaDisk(std::unique_ptr<DiskImage>(image))));
+	ide.Reset();
+	auto flush = [&](u8 command) {
+		ide.IoWrite(0x1f6, 0xe0, 1);
+		ide.IoWrite(0x1f7, command, 1);
+		now += 1000;
+		scheduler.SetNow(now);
+		scheduler.RunDue(now);
+		u8 status = (u8)ide.IoRead(0x1f7, 1);
+		u8 error = (u8)ide.IoRead(0x1f1, 1);
+		return (u16)(status << 8 | error);
+	};
+	u16 cache = flush(0xe7);
+	u16 cacheExt = flush(0xea);
+	Check((cache >> 8 & (kIdeStatusBusy | kIdeStatusError)) == 0
+		&& (cacheExt >> 8 & (kIdeStatusBusy | kIdeStatusError)) == 0
+		&& image->flushes == 2, "ATA flush: the image flushed");
+	image->failing = true;
+	Log::SetSink(StorageErrorSink, nullptr);
+	sStorageErrors.clear();
+	cache = flush(0xe7);
+	cacheExt = flush(0xea);
+	Log::SetSink(nullptr, nullptr);
+	Check((cache >> 8 & (kIdeStatusBusy | kIdeStatusError))
+			== kIdeStatusError && (cache & 0xff) == kIdeErrorAbort
+		&& (cacheExt >> 8 & (kIdeStatusBusy | kIdeStatusError))
+			== kIdeStatusError && (cacheExt & 0xff) == kIdeErrorAbort
+		&& sStorageErrors.size() == 2,
+		"ATA flush: a failed flush is reported (status ERR, error ABRT)");
+}
+
+
+// SYNCHRONIZE CACHE flushes the disk image; a flush that fails is a write
+// error (medium error, write error). A CD-ROM has nothing to flush.
+void
+TestScsiSynchronizeCache()
+{
+	FailingImage* image = new FailingImage;
+	image->failing = false;
+	ScsiDisk disk(std::unique_ptr<DiskImage>(image), "BeBox", "Disk");
+	disk.Reset();
+	RunScsi(disk, { 0x00, 0, 0, 0, 0, 0 });		// the unit attention
+	ScsiSense(disk);
+	auto sync = [](ScsiDevice& device) {
+		return RunScsi(device, { 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+	};
+	bool good = sync(disk) == kScsiStatusGood
+		&& image->flushes == 1;
+	Check(good, "synchronize cache: the image flushed");
+	image->failing = true;
+	Log::SetSink(StorageErrorSink, nullptr);
+	sStorageErrors.clear();
+	bool failed = sync(disk) == kScsiStatusCheckCondition
+		&& ScsiSense(disk) == 0x30c && sStorageErrors.size() == 1;
+	Log::SetSink(nullptr, nullptr);
+	Check(failed, "synchronize cache: a failed flush is a write error");
+
+	Scheduler scheduler;
+	ScsiCd cd(scheduler, 1000, "TOSHIBA", "CD-ROM XM-3401TA");
+	cd.Reset();
+	RunScsi(cd, { 0x00, 0, 0, 0, 0, 0 });
+	ScsiSense(cd);
+	Check(sync(cd) == kScsiStatusGood,
+		"synchronize cache: good on a CD-ROM");
 }
 
 
@@ -1798,6 +1880,75 @@ TestThreadGovernor()
 }	// namespace
 
 
+// A device remaps pages while the other processor's thread reads the
+// page tables (the Cirrus aperture moves for every blit): every entry read
+// is one of the mappings, never a mix, also from L2 tables made meanwhile.
+// Under TSAN=1 this is also a data race check.
+class RemapDevice : public MmioDevice {
+public:
+	virtual u32 MmioRead(u32 addr, int size, int initiator) { return 0; }
+	virtual void MmioWrite(u32 addr, u32 value, int size, int initiator) {}
+	virtual const char* MmioName() const { return "remap"; }
+};
+
+
+void
+TestConcurrentRemap()
+{
+	PhysBus bus;
+	bus.SetThreaded(true);
+	RemapDevice device;
+	std::vector<u8> memory(16 * PhysBus::kPageSize);
+	std::vector<u8> fresh(PhysBus::kPageSize);
+	const u32 kAperture = 0x40000000;
+	const u32 kSize = (u32)memory.size();
+	const int kFreshTables = 256;	// one new L2 table (1 MB) each
+	const u32 kFreshBase = 0x80000000;
+	bus.MapDevice(kAperture, kSize, &device);
+	std::atomic<bool> done(false);
+	std::atomic<int> published(0);
+	std::thread writer([&]() {
+		for (int i = 0; i < 4000; i++) {
+			if ((i & 1) == 0)
+				bus.MapMemory(kAperture, kSize, memory.data(), true);
+			else
+				bus.MapDevice(kAperture, kSize, &device);
+			if (i % 8 == 0 && i / 8 < kFreshTables) {
+				bus.MapMemory(kFreshBase + ((u32)(i / 8) << 20),
+					PhysBus::kPageSize, fresh.data(), false);
+				published.store(i / 8 + 1, std::memory_order_relaxed);
+			}
+		}
+		done = true;
+	});
+	bool consistent = true;
+	u64 reads = 0;
+	while (!done || reads < 1000) {
+		for (u32 page = 0; page < kSize / PhysBus::kPageSize; page++) {
+			u32 address = kAperture + page * PhysBus::kPageSize;
+			BusPage entry = bus.PageSnapshot(address);
+			u8* host = memory.data() + page * PhysBus::kPageSize;
+			bool asMemory = entry.read == host && entry.write == host
+				&& entry.device == nullptr;
+			bool asDevice = entry.read == nullptr && entry.write == nullptr
+				&& entry.device == &device;
+			consistent &= asMemory || asDevice;
+			reads++;
+		}
+		int tables = published.load(std::memory_order_relaxed);
+		for (int table = 0; table < tables; table++) {
+			BusPage entry = bus.PageSnapshot(kFreshBase + ((u32)table << 20));
+			bool unmapped = entry.read == nullptr && entry.write == nullptr
+				&& entry.device == nullptr;
+			bool mapped = entry.read == fresh.data() && entry.write == nullptr;
+			consistent &= unmapped || mapped;
+		}
+	}
+	writer.join();
+	Check(consistent, "concurrent remap: entries read whole");
+}
+
+
 int
 main()
 {
@@ -1825,6 +1976,9 @@ main()
 	TestFloppy();
 	TestScsiSelectionTimeout();
 	TestScsiDiskGeometry();
+	TestScsiSynchronizeCache();
+	TestAtaFlush();
+	TestConcurrentRemap();
 	TestPicPoll();
 	TestPicPollCascade();
 	TestPciNoOptionRom();

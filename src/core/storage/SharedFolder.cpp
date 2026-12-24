@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -113,6 +114,42 @@ Leaf(const std::string& path)
 {
 	size_t slash = path.find_last_of('/');
 	return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+
+// Files being synced back: NAME.bebox-sync.XXXXXX (mkstemp). One an
+// interrupted sync left behind is not shared with BeOS.
+const char* const kTemporarySuffix = ".bebox-sync.";
+
+
+bool
+IsSyncTemporary(const std::string& name)
+{
+	size_t length = strlen(kTemporarySuffix);
+	return name.size() > length + 6
+		&& name.compare(name.size() - 6 - length, length, kTemporarySuffix)
+			== 0;
+}
+
+
+// A single file name: not empty, not "." or "..", no '/' and no NUL.
+bool
+IsPlainName(const std::string& name)
+{
+	return !name.empty() && name != "." && name != ".."
+		&& name.find('/') == std::string::npos
+		&& name.find('\0') == std::string::npos;
+}
+
+
+// A name for a message: control characters as '?'.
+std::string
+Printable(const std::string& name)
+{
+	std::string text;
+	for (char c : name)
+		text += (unsigned char)c < 0x20 ? '?' : c;
+	return text;
 }
 
 
@@ -231,7 +268,8 @@ SharedFolder::_ScanFolder(const std::string& relative, BfsWriter::Node& node,
 	std::vector<std::string> names;
 	while (struct dirent* entry = readdir(dir)) {
 		std::string name = entry->d_name;
-		if (name != "." && name != ".." && name.size() <= 255)
+		if (name != "." && name != ".." && name.size() <= 255
+			&& !IsSyncTemporary(name))
 			names.push_back(name);
 	}
 	closedir(dir);
@@ -393,7 +431,9 @@ SharedFolder::_SaveSnapshot()
 			(unsigned long long)record.bfsSize,
 			(unsigned long long)record.attributesHash);
 	}
-	bool ok = !ferror(file);
+	// on the disk before it replaces the old one (a host crash leaves
+	// one or the other, not an empty file)
+	bool ok = fflush(file) == 0 && !ferror(file) && fsync(fileno(file)) == 0;
 	ok = fclose(file) == 0 && ok;
 	if (!ok || rename(temporary.c_str(), path.c_str()) != 0) {
 		unlink(temporary.c_str());
@@ -463,6 +503,20 @@ SharedFolder::Prepare(std::string& report, std::string& error)
 	bool leftOver = stat((fImage + ".snapshot").c_str(), &st) == 0
 		&& stat(fImage.c_str(), &st) == 0;
 	if (leftOver) {
+		if (!_LoadSnapshot()) {
+			// Without the snapshot the volume cannot be synced, and a new
+			// one would replace BeOS's changes on it: both are kept, and
+			// the folder is not shared until the user decides.
+			error = "The record of the shared folder " + fFolder + " ("
+				+ fImage + ".snapshot) cannot be read, so the changes BeOS "
+				"made on its volume (" + fImage + ") cannot be copied to the "
+				"folder. Both files are kept and the folder is not shared "
+				"this time. To get the changes, copy them from the volume "
+				"(bebox-img ls and bebox-img extract read it). To share the "
+				"folder again and drop the changes not yet copied, delete "
+				+ fImage + ".snapshot.";
+			return false;
+		}
 		std::string syncReport;
 		std::string syncError;
 		if (!Sync(syncReport, syncError)) {
@@ -546,6 +600,14 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 			return;
 		}
 		for (const auto& item : entries) {
+			// one name of the folder, nothing that leads out of it (BeOS
+			// makes no such names; a damaged volume may have them)
+			if (!IsPlainName(item.first)) {
+				failed("the name \"" + Printable(item.first) + "\" in "
+					+ (relative.empty() ? "/" : relative) + " on the volume "
+					"cannot be a file name on the host", 0);
+				continue;
+			}
 			std::string childRelative = relative + "/" + item.first;
 			std::string host = fFolder + childRelative;
 			BfsReader::Stat stat;
@@ -561,6 +623,12 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 			struct stat hostStat;
 			bool hostExists = lstat(host.c_str(), &hostStat) == 0;
 			if (stat.directory) {
+				if (hostExists && !S_ISDIR(hostStat.st_mode)) {
+					// a link (or a file) on the host where BeOS has a
+					// folder: never write through it
+					failed(host + " is not a folder on the host", 0);
+					continue;
+				}
 				if (!hostExists) {
 					if (mkdir(host.c_str(), (stat.mode & 0777) | 0700) != 0) {
 						failed(host, errno);
@@ -600,13 +668,15 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 				// changed on both sides: the host keeps its version
 				target = ConflictName(host);
 			}
-			std::string temporary = target + ".bebox-sync";
-			int fd = open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC,
-				(stat.mode & 0777) | 0600);
+			// a new file of its own beside the target (never one of the
+			// host's), renamed over the target when complete
+			std::string temporary = target + kTemporarySuffix + "XXXXXX";
+			int fd = mkstemp(&temporary[0]);
 			if (fd < 0) {
 				failed(target, errno);
 				continue;
 			}
+			fchmod(fd, (stat.mode & 0777) | 0600);
 			bool readOk = true;
 			int writeError = 0;
 			for (u64 offset = 0; offset < stat.size; ) {

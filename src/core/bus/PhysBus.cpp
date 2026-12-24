@@ -18,9 +18,8 @@ PhysBus::PhysBus()
 	fMapSequence(0),
 	fUnclaimedCount(0)
 {
-	memset(&fEmpty, 0, sizeof(fEmpty));
 	for (int i = 0; i < 4096; i++)
-		fL1[i] = &fEmpty;
+		fL1[i].store(&fEmpty, std::memory_order_relaxed);
 	for (int i = 0; i < kMaxCpus; i++) {
 		fReservation[i] = 0;
 		fReservationValid[i] = false;
@@ -33,8 +32,9 @@ PhysBus::PhysBus()
 PhysBus::~PhysBus()
 {
 	for (int i = 0; i < 4096; i++) {
-		if (fL1[i] != &fEmpty)
-			delete fL1[i];
+		L2Table* table = fL1[i].load(std::memory_order_relaxed);
+		if (table != &fEmpty)
+			delete table;
 	}
 }
 
@@ -42,10 +42,12 @@ PhysBus::~PhysBus()
 PhysBus::L2Table*
 PhysBus::_WritableL2(u32 address)
 {
-	L2Table*& table = fL1[address >> 20];
+	std::atomic<L2Table*>& entry = fL1[address >> 20];
+	L2Table* table = entry.load(std::memory_order_relaxed);
 	if (table == &fEmpty) {
+		// complete (empty) before a CPU can see it
 		table = new L2Table;
-		memset(table, 0, sizeof(L2Table));
+		entry.store(table, std::memory_order_release);
 	}
 	return table;
 }
@@ -56,22 +58,25 @@ PhysBus::_SetPages(u32 base, u32 size, const BusPage& page, u8* hostBase)
 {
 	BusLock lock(*this);
 	struct Sequence {
+		// odd before the entries change (the fence keeps their stores
+		// after it), even again after them (release)
 		Sequence(std::atomic<u32>& count) : fCount(count)
-			{ fCount.fetch_add(1); }
-		~Sequence() { fCount.fetch_add(1); }
+			{ fCount.fetch_add(1, std::memory_order_relaxed);
+			  std::atomic_thread_fence(std::memory_order_release); }
+		~Sequence() { fCount.fetch_add(1, std::memory_order_release); }
 		std::atomic<u32>& fCount;
 	} sequence(fMapSequence);
 	u64 end = (u64)base + size;
 	for (u64 address = base & ~kPageMask; address < end;
 			address += kPageSize) {
-		BusPage& target = _WritableL2((u32)address)
-			->pages[(address >> kPageShift) & 0xff];
-		target = page;
+		BusPage entry = page;
 		if (hostBase != nullptr) {
 			u8* host = hostBase + (address - base);
-			target.read = host;
-			target.write = page.write != nullptr ? host : nullptr;
+			entry.read = host;
+			entry.write = page.write != nullptr ? host : nullptr;
 		}
+		_WritableL2((u32)address)->pages[(address >> kPageShift) & 0xff]
+			.Store(entry);
 	}
 	_Notify();
 }
@@ -200,7 +205,7 @@ u8
 PhysBus::Read8(u32 address, int initiator)
 {
 	BusLock lock(*this);
-	const BusPage& page = Page(address);
+	BusPage page = Page(address);
 	if (page.read != nullptr)
 		return page.read[address & kPageMask];
 	return (u8)_DeviceRead(page, address, 1, initiator);
@@ -214,7 +219,7 @@ PhysBus::Read16(u32 address, int initiator)
 		return (u16)(Read8(address, initiator) << 8)
 			| Read8(address + 1, initiator);
 	BusLock lock(*this);
-	const BusPage& page = Page(address);
+	BusPage page = Page(address);
 	if (page.read != nullptr)
 		return LoadBE16(page.read + (address & kPageMask));
 	return (u16)_DeviceRead(page, address, 2, initiator);
@@ -231,7 +236,7 @@ PhysBus::Read32(u32 address, int initiator)
 		return value;
 	}
 	BusLock lock(*this);
-	const BusPage& page = Page(address);
+	BusPage page = Page(address);
 	if (page.read != nullptr)
 		return LoadBE32(page.read + (address & kPageMask));
 	return _DeviceRead(page, address, 4, initiator);
@@ -251,7 +256,7 @@ PhysBus::Write8(u32 address, u8 value, int initiator)
 {
 	SnoopStore(address, 1, initiator);
 	BusLock lock(*this);
-	const BusPage& page = Page(address);
+	BusPage page = Page(address);
 	if (page.write != nullptr)
 		page.write[address & kPageMask] = value;
 	else
@@ -269,7 +274,7 @@ PhysBus::Write16(u32 address, u16 value, int initiator)
 	}
 	SnoopStore(address, 2, initiator);
 	BusLock lock(*this);
-	const BusPage& page = Page(address);
+	BusPage page = Page(address);
 	if (page.write != nullptr)
 		StoreBE16(page.write + (address & kPageMask), value);
 	else
@@ -287,7 +292,7 @@ PhysBus::Write32(u32 address, u32 value, int initiator)
 	}
 	SnoopStore(address, 4, initiator);
 	BusLock lock(*this);
-	const BusPage& page = Page(address);
+	BusPage page = Page(address);
 	if (page.write != nullptr)
 		StoreBE32(page.write + (address & kPageMask), value);
 	else
@@ -311,7 +316,7 @@ PhysBus::DmaRead(u32 address, void* buffer, u32 length)
 	while (length > 0) {
 		u32 offset = address & kPageMask;
 		u32 chunk = std::min(length, kPageSize - offset);
-		const BusPage& page = Page(address);
+		BusPage page = Page(address);
 		if (page.read != nullptr) {
 			memcpy(out, page.read + offset, chunk);
 		} else {
@@ -334,7 +339,7 @@ PhysBus::DmaWrite(u32 address, const void* buffer, u32 length)
 		u32 offset = address & kPageMask;
 		u32 chunk = std::min(length, kPageSize - offset);
 		SnoopStore(address, chunk, kInitiatorDma);
-		const BusPage& page = Page(address);
+		BusPage page = Page(address);
 		if (page.write != nullptr) {
 			memcpy(page.write + offset, in, chunk);
 		} else {

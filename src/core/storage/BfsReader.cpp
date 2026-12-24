@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <set>
 
 namespace bebox {
 
@@ -94,8 +95,12 @@ BfsReader::_TryVolume(u64 offset)
 		fBlockSize = _U32(super + 40);
 		fAgShift = _U32(super + 76);
 		fInodeSize = _U32(super + 64);
+		// BFS stores one inode a block: an inode size other than the
+		// block size is a damaged superblock (the inode buffers are a
+		// block long)
 		if (fBlockSize < 512 || fBlockSize > 65536
-			|| (fBlockSize & (fBlockSize - 1)) != 0 || fAgShift > 31)
+			|| (fBlockSize & (fBlockSize - 1)) != 0 || fAgShift > 31
+			|| fInodeSize != fBlockSize)
 			continue;
 		fRoot = _Run(super + 116);
 		// clean: marked so, with nothing left in the log
@@ -428,7 +433,11 @@ BfsReader::_TreeEntries(const Inode& directory, RawEntries& entries)
 		node = count > 0 && valuesAt + 8 <= nodeSize ? _U64(p + valuesAt)
 			: _U64(p + 16);
 	}
-	for (int leaves = 0; leaves < 1000000; leaves++) {
+	// each leaf once: a damaged right link may lead back (a loop), and
+	// there are no more nodes than the tree's stream holds
+	std::set<u64> leaves;
+	u64 nodes = directory.size / nodeSize + 1;
+	while (leaves.insert(node).second && leaves.size() <= nodes) {
 		const u8* p = data.data();
 		u16 count = _U16(p + 24);
 		u16 keyLength = _U16(p + 26);
@@ -450,6 +459,7 @@ BfsReader::_TreeEntries(const Inode& directory, RawEntries& entries)
 			return true;
 		if (!_ReadStream(directory, right, data.data(), nodeSize))
 			return false;
+		node = right;
 	}
 	return false;
 }
@@ -535,7 +545,7 @@ bool
 BfsReader::ReadAttributes(u64 block, std::vector<BfsAttribute>& attributes)
 {
 	attributes.clear();
-	std::vector<u8> raw(fInodeSize);
+	std::vector<u8> raw(fBlockSize);
 	if (!_ReadBlocks(block, 1, raw.data()) || _U32(raw.data()) != kInodeMagic)
 		return false;
 	size_t position = kSmallDataStart;

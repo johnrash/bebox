@@ -13,6 +13,8 @@
 #include "core/storage/DiskImage.h"
 #include "core/storage/SharedFolder.h"
 
+#include <dirent.h>
+
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -424,6 +426,303 @@ TestSharedFolderFailures(const std::string& work)
 }	// namespace
 
 
+// Names on the volume that are not one file name ("../x", "a/b", "..")
+// are refused and nothing is written outside the folder; the sync counts
+// as failed, so the volume stays and nothing is deleted. A host link
+// where BeOS has a folder is not written through.
+void
+TestSharedFolderNames(const std::string& work)
+{
+	std::string folder = work + "/names";
+	std::string outside = work + "/names-outside";
+	std::string image = work + "/names.qcow2";
+	system(("rm -rf '" + folder + "' '" + outside + "' '" + image + "' '"
+		+ image + ".snapshot' '" + work + "/escape.txt'").c_str());
+	mkdir(folder.c_str(), 0755);
+	mkdir(outside.c_str(), 0755);
+	WriteText(folder + "/keep.txt", "keep");
+	mkdir((folder + "/linked").c_str(), 0755);
+	SharedFolder share(folder, image);
+	std::string report, error;
+	Check(share.Prepare(report, error), "names: volume built");
+
+	// the host folder "linked" becomes a link to a folder outside
+	rmdir((folder + "/linked").c_str());
+	symlink(outside.c_str(), (folder + "/linked").c_str());
+
+	BfsWriter::Node root;
+	root.directory = true;
+	root.name = "names";
+	root.children.push_back(TextNode("../escape.txt", "escaped"));
+	root.children.push_back(TextNode("a/b", "slash"));
+	BfsWriter::Node dots;
+	dots.directory = true;
+	dots.name = "..";
+	dots.children.push_back(TextNode("dots.txt", "dots"));
+	root.children.push_back(dots);
+	root.children.push_back(TextNode("a..b", "legal"));
+	BfsWriter::Node linked;
+	linked.directory = true;
+	linked.name = "linked";
+	linked.children.push_back(TextNode("through.txt", "through the link"));
+	root.children.push_back(linked);
+	{
+		std::unique_ptr<DiskImage> disk = DiskImage::Open(image, false,
+			error);
+		Check(disk && BfsWriter::Write([&disk](u64 offset, const void* buffer,
+				size_t length) {
+				return disk->Write(offset, buffer, length);
+			}, disk->Size(), "names", root, error), "names: volume changed");
+	}
+	bool synced = share.Sync(report, error);
+	Check(!synced, "names: sync fails (" + error + ")");
+	Check(!Exists(work + "/escape.txt") && !Exists(work + "/dots.txt")
+		&& !Exists(folder + "/a"), "names: nothing written outside");
+	Check(!Exists(outside + "/through.txt"), "names: no write through a "
+		"host link");
+	Check(ReadText(folder + "/a..b") == "legal", "names: a..b synced");
+	Check(Exists(folder + "/keep.txt"), "names: nothing deleted");
+	Check(Exists(image) && Exists(image + ".snapshot"),
+		"names: volume and snapshot kept");
+	std::ifstream snapshot(image + ".snapshot");
+	std::string text((std::istreambuf_iterator<char>(snapshot)),
+		std::istreambuf_iterator<char>());
+	Check(text.find("escape") == std::string::npos
+		&& text.find("a/b") == std::string::npos
+		&& text.find("dots") == std::string::npos,
+		"names: refused names not in the snapshot");
+}
+
+
+// The file a sync writes before renaming it over its target is a new one
+// of its own: a host file named like it ("notes.bebox-sync") is left
+// alone, and one an interrupted sync left behind is not shared.
+void
+TestSharedFolderTemporary(const std::string& work)
+{
+	std::string folder = work + "/temporary";
+	std::string image = work + "/temporary.qcow2";
+	system(("rm -rf '" + folder + "' '" + image + "' '" + image
+		+ ".snapshot'").c_str());
+	mkdir(folder.c_str(), 0755);
+	WriteText(folder + "/notes", "notes");
+	SharedFolder share(folder, image);
+	std::string report, error;
+	Check(share.Prepare(report, error), "temporary: volume built");
+	WriteText(folder + "/notes.bebox-sync", "precious");
+
+	BfsWriter::Node root;
+	root.directory = true;
+	root.name = "temporary";
+	root.children.push_back(TextNode("notes", "notes edited in BeOS"));
+	{
+		std::unique_ptr<DiskImage> disk = DiskImage::Open(image, false,
+			error);
+		Check(disk && BfsWriter::Write([&disk](u64 offset, const void* buffer,
+				size_t length) {
+				return disk->Write(offset, buffer, length);
+			}, disk->Size(), "temporary", root, error),
+			"temporary: volume changed");
+	}
+	Check(share.Sync(report, error), "temporary: synced" + (error.empty()
+		? std::string() : ": " + error));
+	Check(ReadText(folder + "/notes") == "notes edited in BeOS",
+		"temporary: the edit synced");
+	Check(ReadText(folder + "/notes.bebox-sync") == "precious",
+		"temporary: the host's notes.bebox-sync kept");
+	int files = 0;
+	if (DIR* dir = opendir(folder.c_str())) {
+		while (struct dirent* entry = readdir(dir))
+			files += entry->d_name[0] != '.';
+		closedir(dir);
+	}
+	Check(files == 2, "temporary: no temporary file left");
+
+	// left behind by an interrupted sync: not on the next volume
+	WriteText(folder + "/notes.bebox-sync.a1B2c3", "half written");
+	SharedFolder next(folder, image);
+	Check(next.Prepare(report, error), "temporary: next volume built");
+	std::unique_ptr<DiskImage> disk = DiskImage::Open(image, true, error);
+	BfsReader reader([&disk](u64 offset, void* buffer, size_t length) {
+		return disk->Read(offset, buffer, length);
+	});
+	std::vector<u64> volumes = reader.FindVolumes(std::vector<u64>());
+	BfsReader::RawEntries entries;
+	bool listed = !volumes.empty() && reader.Mount(volumes[0])
+		&& reader.ListBlock(reader.RootBlock(), entries);
+	bool leftOver = false;
+	for (const auto& entry : entries)
+		leftOver |= entry.first == "notes.bebox-sync.a1B2c3";
+	Check(listed && entries.size() == 2 && !leftOver,
+		"temporary: a left over temporary file is not shared");
+}
+
+
+// A volume left from an earlier session whose snapshot cannot be read is
+// neither synced nor replaced: power on reports it and keeps both.
+void
+TestSharedFolderBadSnapshot(const std::string& work)
+{
+	std::string folder = work + "/badsnapshot";
+	std::string image = work + "/badsnapshot.qcow2";
+	system(("rm -rf '" + folder + "' '" + image + "' '" + image
+		+ ".snapshot'").c_str());
+	mkdir(folder.c_str(), 0755);
+	WriteText(folder + "/a.txt", "alpha");
+	std::string report, error;
+	{
+		SharedFolder share(folder, image);
+		Check(share.Prepare(report, error), "bad snapshot: volume built");
+	}
+	// BeOS added a file, then the snapshot got damaged
+	BfsWriter::Node root;
+	root.directory = true;
+	root.name = "badsnapshot";
+	root.children.push_back(TextNode("a.txt", "alpha"));
+	root.children.push_back(TextNode("new.txt", "made in BeOS"));
+	{
+		std::unique_ptr<DiskImage> disk = DiskImage::Open(image, false,
+			error);
+		Check(disk && BfsWriter::Write([&disk](u64 offset, const void* buffer,
+				size_t length) {
+				return disk->Write(offset, buffer, length);
+			}, disk->Size(), "badsnapshot", root, error),
+			"bad snapshot: volume changed");
+	}
+	WriteText(image + ".snapshot", "garbage");
+
+	SharedFolder share(folder, image);
+	bool prepared = share.Prepare(report, error);
+	Check(!prepared && error.find(".snapshot") != std::string::npos,
+		"bad snapshot: power on reports it (" + error + ")");
+	Check(ReadText(image + ".snapshot") == "garbage",
+		"bad snapshot: the snapshot kept");
+	std::unique_ptr<DiskImage> disk = DiskImage::Open(image, true, error);
+	bool kept = false;
+	if (disk) {
+		BfsReader reader([&disk](u64 offset, void* buffer, size_t length) {
+			return disk->Read(offset, buffer, length);
+		});
+		std::vector<u64> volumes = reader.FindVolumes(std::vector<u64>());
+		std::vector<u8> data;
+		kept = !volumes.empty() && reader.Mount(volumes[0])
+			&& reader.ReadFile("/new.txt", data, error)
+			&& std::string(data.begin(), data.end()) == "made in BeOS";
+	}
+	Check(kept, "bad snapshot: BeOS's change still on the volume");
+	Check(!Exists(folder + "/new.txt"), "bad snapshot: nothing synced");
+
+	// the way out the message gives: delete the snapshot
+	disk.reset();
+	unlink((image + ".snapshot").c_str());
+	SharedFolder again(folder, image);
+	Check(again.Prepare(report, error) && Exists(image + ".snapshot"),
+		"bad snapshot: shared again once the snapshot is deleted");
+}
+
+
+// A directory leaf whose right link leads back to itself (a damaged
+// volume) is a bad directory, not an endless list.
+void
+TestTreeLoop(const std::string& work)
+{
+	std::string path = work + "/loop.img";
+	unlink(path.c_str());
+	const u64 kVolume = 64ull << 20;
+	std::string error;
+	if (!RawImage::Create(path, kVolume, error)) {
+		Check(false, "tree loop: image created");
+		return;
+	}
+	std::unique_ptr<DiskImage> image = DiskImage::Open(path, false, error);
+	BfsWriter::Node root = Directory("root");
+	root.children.push_back(File("a", 1));
+	root.children.push_back(File("b", 2));
+	Check(BfsWriter::Write([&image](u64 offset, const void* buffer,
+			size_t length) {
+			return image->Write(offset, buffer, length);
+		}, kVolume, "Loop", root, error), "tree loop: volume written");
+	std::vector<u64> reads;
+	BfsReader reader([&image, &reads](u64 offset, void* buffer,
+			size_t length) {
+		reads.push_back(offset);
+		return image->Read(offset, buffer, length);
+	});
+	BfsReader::RawEntries entries;
+	bool mounted = reader.Mount(0);
+	reads.clear();
+	// the inode, the tree header, the root node (a leaf: two entries)
+	Check(mounted && reader.ListBlock(reader.RootBlock(), entries)
+		&& entries.size() == 2 && reads.size() == 3,
+		"tree loop: the directory lists");
+	if (reads.size() != 3)
+		return;
+	u8 rootNode[8];
+	image->Read(reads[1] + 16, rootNode, 8);	// its stream offset
+	u64 within = LoadBE64(rootNode) % BfsWriter::kBlockSize;
+	image->Write(reads[2] + within + 8, rootNode, 8);	// as its right link
+	reads.clear();
+	bool listed = reader.ListBlock(reader.RootBlock(), entries);
+	Check(!listed && reads.size() < 10, "tree loop: refused");
+	image.reset();
+	unlink(path.c_str());
+}
+
+
+// A superblock whose inode size is not the block size (damaged, or
+// written by someone else than BFS) is not mounted: the reader's inode
+// buffers are a block long.
+void
+TestInodeGeometry(const std::string& work)
+{
+	std::string path = work + "/geometry.img";
+	unlink(path.c_str());
+	const u64 kVolume = 64ull << 20;
+	std::string error;
+	if (!RawImage::Create(path, kVolume, error)) {
+		Check(false, "geometry: image created");
+		return;
+	}
+	std::unique_ptr<DiskImage> image = DiskImage::Open(path, false, error);
+	BfsWriter::Node root = Directory("root");
+	BfsWriter::Node file = File("file", 10);
+	file.attributes.push_back({ "BEOS:TYPE", 0x4d494d53,
+		std::vector<u8>({ 'a', '/', 'b', 0 }) });
+	root.children.push_back(file);
+	Check(BfsWriter::Write([&image](u64 offset, const void* buffer,
+			size_t length) {
+			return image->Write(offset, buffer, length);
+		}, kVolume, "Geometry", root, error), "geometry: volume written");
+	auto mountWith = [&image](u32 inodeSize) {
+		// the writer's superblock: at the start, big endian
+		u8 size[4] = { (u8)(inodeSize >> 24), (u8)(inodeSize >> 16),
+			(u8)(inodeSize >> 8), (u8)inodeSize };
+		image->Write(64, size, 4);
+		BfsReader reader([&image](u64 offset, void* buffer, size_t length) {
+			return image->Read(offset, buffer, length);
+		});
+		if (!reader.Mount(0))
+			return false;
+		// what used to write a block into an inode size buffer
+		BfsReader::RawEntries entries;
+		std::vector<BfsAttribute> attributes;
+		reader.ListBlock(reader.RootBlock(), entries);
+		for (const auto& entry : entries)
+			reader.ReadAttributes(entry.second, attributes);
+		return true;
+	};
+	Check(mountWith(BfsWriter::kBlockSize), "geometry: inode size = block "
+		"size mounts");
+	Check(!mountWith(BfsWriter::kBlockSize / 4), "geometry: smaller inode "
+		"size refused");
+	Check(!mountWith(0), "geometry: inode size 0 refused");
+	Check(!mountWith(BfsWriter::kBlockSize * 2), "geometry: larger inode "
+		"size refused");
+	image.reset();
+	unlink(path.c_str());
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -545,8 +844,13 @@ main(int argc, char** argv)
 	image.reset();
 	unlink(path.c_str());
 
+	TestInodeGeometry(work);
+	TestTreeLoop(work);
 	TestSharedFolder(work);
 	TestSharedFolderFailures(work);
+	TestSharedFolderNames(work);
+	TestSharedFolderTemporary(work);
+	TestSharedFolderBadSnapshot(work);
 
 	printf("%d failures\n", sFailures);
 	return sFailures == 0 ? 0 : 1;

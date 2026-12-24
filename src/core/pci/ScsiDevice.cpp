@@ -199,12 +199,16 @@ ScsiDevice::Execute(ScsiCommand& command)
 			return;
 		case 0x1d:		// SEND DIAGNOSTIC
 		case 0x2f:		// VERIFY(10)
-		case 0x35:		// SYNCHRONIZE CACHE
 		case 0x0b:		// SEEK(6)
 		case 0x2b:		// SEEK(10)
 		case 0x01:		// REZERO UNIT
 		case 0x16:		// RESERVE
 		case 0x17:		// RELEASE
+			return;
+		case 0x35:		// SYNCHRONIZE CACHE(10)
+			// a write error if what was written cannot be made to last
+			if (!SynchronizeCache())
+				CheckCondition(command, kSenseMediumError, 0x0c);
 			return;
 	}
 	if (!ExecuteSpecific(command)) {
@@ -398,6 +402,19 @@ ScsiDisk::DataOutSpecific(ScsiCommand& command, const std::vector<u8>& data)
 			CheckCondition(command, kSenseMediumError, 0x0c);
 		}
 	}
+}
+
+
+// The disk reports a write cache (mode page 8): the guest's cache flush
+// puts the image's writes on the host's disk.
+bool
+ScsiDisk::SynchronizeCache()
+{
+	if (fImage->Flush())
+		return true;
+	BB_LOG(kLogStorage, kLogError, "cannot flush the disk image %s to the "
+		"disk: BeOS gets a write error", fImage->Path().c_str());
+	return false;
 }
 
 
