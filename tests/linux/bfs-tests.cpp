@@ -424,6 +424,74 @@ TestSharedFolderFailures(const std::string& work)
 }	// namespace
 
 
+// Names on the volume that are not one file name ("../x", "a/b", "..")
+// are refused and nothing is written outside the folder; the sync counts
+// as failed, so the volume stays and nothing is deleted. A host link
+// where BeOS has a folder is not written through.
+void
+TestSharedFolderNames(const std::string& work)
+{
+	std::string folder = work + "/names";
+	std::string outside = work + "/names-outside";
+	std::string image = work + "/names.qcow2";
+	system(("rm -rf '" + folder + "' '" + outside + "' '" + image + "' '"
+		+ image + ".snapshot' '" + work + "/escape.txt'").c_str());
+	mkdir(folder.c_str(), 0755);
+	mkdir(outside.c_str(), 0755);
+	WriteText(folder + "/keep.txt", "keep");
+	mkdir((folder + "/linked").c_str(), 0755);
+	SharedFolder share(folder, image);
+	std::string report, error;
+	Check(share.Prepare(report, error), "names: volume built");
+
+	// the host folder "linked" becomes a link to a folder outside
+	rmdir((folder + "/linked").c_str());
+	symlink(outside.c_str(), (folder + "/linked").c_str());
+
+	BfsWriter::Node root;
+	root.directory = true;
+	root.name = "names";
+	root.children.push_back(TextNode("../escape.txt", "escaped"));
+	root.children.push_back(TextNode("a/b", "slash"));
+	BfsWriter::Node dots;
+	dots.directory = true;
+	dots.name = "..";
+	dots.children.push_back(TextNode("dots.txt", "dots"));
+	root.children.push_back(dots);
+	root.children.push_back(TextNode("a..b", "legal"));
+	BfsWriter::Node linked;
+	linked.directory = true;
+	linked.name = "linked";
+	linked.children.push_back(TextNode("through.txt", "through the link"));
+	root.children.push_back(linked);
+	{
+		std::unique_ptr<DiskImage> disk = DiskImage::Open(image, false,
+			error);
+		Check(disk && BfsWriter::Write([&disk](u64 offset, const void* buffer,
+				size_t length) {
+				return disk->Write(offset, buffer, length);
+			}, disk->Size(), "names", root, error), "names: volume changed");
+	}
+	bool synced = share.Sync(report, error);
+	Check(!synced, "names: sync fails (" + error + ")");
+	Check(!Exists(work + "/escape.txt") && !Exists(work + "/dots.txt")
+		&& !Exists(folder + "/a"), "names: nothing written outside");
+	Check(!Exists(outside + "/through.txt"), "names: no write through a "
+		"host link");
+	Check(ReadText(folder + "/a..b") == "legal", "names: a..b synced");
+	Check(Exists(folder + "/keep.txt"), "names: nothing deleted");
+	Check(Exists(image) && Exists(image + ".snapshot"),
+		"names: volume and snapshot kept");
+	std::ifstream snapshot(image + ".snapshot");
+	std::string text((std::istreambuf_iterator<char>(snapshot)),
+		std::istreambuf_iterator<char>());
+	Check(text.find("escape") == std::string::npos
+		&& text.find("a/b") == std::string::npos
+		&& text.find("dots") == std::string::npos,
+		"names: refused names not in the snapshot");
+}
+
+
 // A superblock whose inode size is not the block size (damaged, or
 // written by someone else than BFS) is not mounted: the reader's inode
 // buffers are a block long.
@@ -602,6 +670,7 @@ main(int argc, char** argv)
 	TestInodeGeometry(work);
 	TestSharedFolder(work);
 	TestSharedFolderFailures(work);
+	TestSharedFolderNames(work);
 
 	printf("%d failures\n", sFailures);
 	return sFailures == 0 ? 0 : 1;

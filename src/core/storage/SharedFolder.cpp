@@ -116,6 +116,27 @@ Leaf(const std::string& path)
 }
 
 
+// A single file name: not empty, not "." or "..", no '/' and no NUL.
+bool
+IsPlainName(const std::string& name)
+{
+	return !name.empty() && name != "." && name != ".."
+		&& name.find('/') == std::string::npos
+		&& name.find('\0') == std::string::npos;
+}
+
+
+// A name for a message: control characters as '?'.
+std::string
+Printable(const std::string& name)
+{
+	std::string text;
+	for (char c : name)
+		text += (unsigned char)c < 0x20 ? '?' : c;
+	return text;
+}
+
+
 // "NAME (BeBox)", numbered when that exists too.
 std::string
 ConflictName(const std::string& path)
@@ -546,6 +567,14 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 			return;
 		}
 		for (const auto& item : entries) {
+			// one name of the folder, nothing that leads out of it (BeOS
+			// makes no such names; a damaged volume may have them)
+			if (!IsPlainName(item.first)) {
+				failed("the name \"" + Printable(item.first) + "\" in "
+					+ (relative.empty() ? "/" : relative) + " on the volume "
+					"cannot be a file name on the host", 0);
+				continue;
+			}
 			std::string childRelative = relative + "/" + item.first;
 			std::string host = fFolder + childRelative;
 			BfsReader::Stat stat;
@@ -561,6 +590,12 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 			struct stat hostStat;
 			bool hostExists = lstat(host.c_str(), &hostStat) == 0;
 			if (stat.directory) {
+				if (hostExists && !S_ISDIR(hostStat.st_mode)) {
+					// a link (or a file) on the host where BeOS has a
+					// folder: never write through it
+					failed(host + " is not a folder on the host", 0);
+					continue;
+				}
 				if (!hostExists) {
 					if (mkdir(host.c_str(), (stat.mode & 0777) | 0700) != 0) {
 						failed(host, errno);
