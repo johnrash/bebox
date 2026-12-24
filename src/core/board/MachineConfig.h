@@ -57,6 +57,11 @@ struct MachineConfig {
 	u32				busHz = 33000000;	// processor and PCI bus
 	// Average CPU cycles per instruction, times 100.
 	u32				cpiPercent = 100;
+	// Slow instructions, cache misses, the bus, the video card's drawing
+	// engine and the hard disks take about the time they take in a real
+	// BeBox (default in the app). Without, every instruction takes
+	// cpiPercent and the devices next to no time.
+	bool			realTiming = false;
 	// Emulated time slice per CPU, in microseconds.
 	u32				quantumUs = 10;
 	// Each processor on a host thread of its own (they run at the same

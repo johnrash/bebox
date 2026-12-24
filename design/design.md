@@ -146,6 +146,39 @@ so is one that branches to itself with external interrupts enabled
 (`b .`): BeOS R4.5's idle loop, which would otherwise keep both processors
 busy all the time (a guest at rest then costs next to nothing).
 
+### Real timing
+
+Without it every instruction takes the CPI setting's time and the devices
+answer at once, which made the emulated machine up to ten times and more as
+fast as a real BeBox in graphics and disk benchmarks.
+`MachineConfig::realTiming` (`--real-timing`; the app's default, stored as
+`real_timing` in the profile) adds the time the hardware takes. It changes
+only when things happen, never the results:
+
+- **Processor** (`PpcTiming.cpp`): slow instructions (divide, multiply,
+  `sync`, load multiple ...) take their extra cycles from a table. The
+  pipeline is not modelled. The caches keep tags only (16 KB, 4 ways on the
+  603e; 8 KB, 2 ways on the 603); the data always come from memory. The 603
+  has no shared state (MEI), so a line one processor loads leaves the
+  other's data cache. Line fills, write-backs and PCI, ISA and board
+  accesses are counted in bus clocks, which do not depend on the
+  processor's speed or the speed setting. The execution loop is a template,
+  so that machines without real timing do not pay for the checks.
+- **Threaded mode**: the tags are relaxed atomics. A race can lose a tag or
+  keep one too long, which only changes how long a later access takes.
+- **Drawing engines** (S3, Cirrus): the drawing is done at once, and the
+  status shows the engine busy for as long as the chip would need.
+- **Hard disks** (`DiskTiming.h`): seeks, rotation, track changes and
+  read-ahead of a 1 GB, 5400 rpm drive. A SCSI disk holds the bus without a
+  request while it works. CD-ROM and floppy drives are not slowed.
+
+The constants for the bus, the S3 engine and the disk are tuned so that
+BeRometer 1.2.1 in BeOS R4.5 comes near the results of a real 133 MHz BeBox:
+24 of its 27 tests are within 30%, against 6 without real timing. Outside
+are file creation (26% of the real time) and the two graphics string tests
+(60% and 57%); in threaded mode the memory test too (64%). There are no
+measurements of a 66 MHz machine or of the Cirrus card.
+
 ## Processor
 
 An interpreter dispatching on the primary opcode through a table. State: GPRs, FPRs, CR,

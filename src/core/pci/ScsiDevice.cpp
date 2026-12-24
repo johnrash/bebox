@@ -328,6 +328,10 @@ ScsiDisk::ExecuteSpecific(ScsiCommand& command)
 			if (fActivity)
 				fActivity(true);
 			command.dataIn.resize((size_t)count * 512);
+			if (fTiming.IsEnabled()) {
+				command.busyTicks = fTiming.Transfer(fScheduler->Now(), lba,
+					count, false, blocks);
+			}
 			if (!fImage->Read(lba * 512, command.dataIn.data(),
 					command.dataIn.size()))
 				CheckCondition(command, kSenseMediumError, 0x11);
@@ -378,6 +382,10 @@ ScsiDisk::DataOutSpecific(ScsiCommand& command, const std::vector<u8>& data)
 		|| opcode == 0xaa) {
 		if (fActivity)
 			fActivity(true);
+		if (fTiming.IsEnabled()) {
+			command.busyTicks = fTiming.Transfer(fScheduler->Now(),
+				fWriteLba, (u32)(data.size() / 512), true, BlockCount());
+		}
 		if (fImage->Write(fWriteLba * 512, data.data(), data.size()))
 			fWriteFailing = false;
 		else {

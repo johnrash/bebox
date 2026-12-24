@@ -125,6 +125,7 @@ Settings::_ResetProfile()
 {
 	machine = MachineConfig();
 	machine.threadPerCpu = true;
+	machine.realTiming = true;
 	romDirectory = Directory();
 	romDirectory << "/ROMs";
 	bootRomImage = "";
@@ -172,6 +173,8 @@ Settings::_ReadProfile(const BMessage& archive)
 		machine.cpiPercent = value;
 	if (archive.FindBool("thread_per_cpu", &flag) == B_OK)
 		machine.threadPerCpu = flag;
+	if (archive.FindBool("real_timing", &flag) == B_OK)
+		machine.realTiming = flag;
 	if (archive.FindString("rom_directory", &string) == B_OK)
 		romDirectory = string;
 	if (archive.FindString("boot_rom_image", &string) == B_OK)
@@ -247,6 +250,7 @@ Settings::_WriteProfile(BMessage& archive) const
 	archive.AddInt32("quantum", machine.quantumUs);
 	archive.AddInt32("cpi_percent", machine.cpiPercent);
 	archive.AddBool("thread_per_cpu", machine.threadPerCpu);
+	archive.AddBool("real_timing", machine.realTiming);
 	archive.AddString("rom_directory", romDirectory);
 	archive.AddString("boot_rom_image", bootRomImage);
 	archive.AddString("hobbit_kernel", machine.hobbitKernelPath.c_str());

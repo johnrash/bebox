@@ -115,6 +115,11 @@ public:
 		int		index = 0;			// bus initiator number
 		u32		ticksPerInstruction = 2;
 		u32		ticksPerTimebase = 32;
+		// Real timing (0: off, an instruction takes ticksPerInstruction
+		// whatever it does): slow instructions take their cycles, and
+		// memory and device accesses the time on the bus. That is the same
+		// at any processor speed, so it is counted in bus clocks.
+		u32		ticksPerBusClock = 0;
 		// With two processors: how far behind the largest timebase
 		// either one read a read may be and still return that (see
 		// PhysBus::ObserveTimebase()); 0 for one processor.
@@ -294,7 +299,37 @@ private:
 			void				_Execute(u64 until, bool singleStep);
 			void				_CheckInterrupts();
 			bool				_FetchSlow(u32 address, u32& instruction);
+			template<bool kTimed>
+			void				_ExecuteLoop();
 			void				_UpdateStopAt();
+
+	// Real timing (PpcTiming.cpp): the caches keep tags only.
+	static const int kCacheSets = 128;
+	static const int kCacheWays = 4;
+	struct CacheTags {
+		// physical line address, bit 0: valid, bit 1: modified; the most
+		// recently used first. Atomic because the other processor takes
+		// lines out.
+		std::atomic<u32> way[kCacheSets][kCacheWays];
+	};
+			void				_ResetTiming();
+	static const u8 kSpecialCost = 0xff;	// ask _ExtraCycles()
+			u32					_ExtraCycles(u32 instruction) const;
+			void				_TimeFetch(u32 pa);
+			void				_TimeData(u32 pa, int size, bool store);
+			bool				_CacheAccess(CacheTags& cache, u32 line,
+									bool store);
+			bool				_DropLine(u32 line);
+			void				_TimeAccess(u32 pa, int size, bool store)
+	{
+		if (fConfig.ticksPerBusClock == 0)
+			return;
+		u32 wanted = (pa & ~31u) | (store ? 3 : 1);
+		u32 newest = fDataTags.way[(pa >> 5) & (kCacheSets - 1)][0].load(
+			std::memory_order_relaxed);
+		if ((newest | (store ? 0 : 2)) != (wanted | 2))
+			_TimeData(pa, size, store);
+	}
 
 	// Exceptions. All of them redirect pc and return false so handlers
 	// can 'return c.Raise...()'.
@@ -355,6 +390,12 @@ public:
 			// idle loop of BeOS R3 and later): nothing changes until an
 			// exception, so the CPU dozes until then instead of spinning.
 			void				IdleUntilInterrupt();
+			// Real timing: the processor whose data cache snoops this one's
+			// (set before both run).
+			void				SetCachePeer(PpcCpu* peer) { fCachePeer = peer; }
+			// Cache instructions, with real timing.
+			void				TimeDcbz(u32 pa);
+			void				TimeFlushLine(u32 pa, bool keep);
 private:
 			bool				_ReadSlow(u32 ea, int size, u64& value);
 			bool				_WriteSlow(u32 ea, int size, u64 value);
@@ -440,6 +481,12 @@ private:
 			u32					fSoftGen;
 			u32					fFetchTag;
 			u8*					fFetchHost;
+			u32					fFetchPa;		// the page's physical address
+			u32					fFetchLine;		// last line fetched from (EA)
+			const u8*			fPrimaryCosts;	// by primary opcode
+			PpcCpu*				fCachePeer = nullptr;
+			CacheTags			fDataTags;
+			CacheTags			fFetchTags;
 
 			PhysBus&			fBus;
 			Config				fConfig;
@@ -463,6 +510,7 @@ PpcCpu::Read8(u32 ea, u8& value)
 	const SoftTlbEntry& e = fCurRead[(ea >> 12) & (kSoftTlbSize - 1)];
 	if (e.tag == ((ea & ~0xfffu) | fSoftGen)) {
 		value = e.host[ea & 0xfff];
+		_TimeAccess(e.pa | (ea & 0xfff), 1, false);
 		return true;
 	}
 	u64 v;
@@ -479,6 +527,7 @@ PpcCpu::Read16(u32 ea, u16& value)
 	const SoftTlbEntry& e = fCurRead[(ea >> 12) & (kSoftTlbSize - 1)];
 	if (e.tag == ((ea & ~0xfffu) | fSoftGen) && (ea & 0xfff) <= 0xffe) {
 		value = LoadBE16(e.host + (ea & 0xfff));
+		_TimeAccess(e.pa | (ea & 0xfff), 2, false);
 		return true;
 	}
 	u64 v;
@@ -495,6 +544,7 @@ PpcCpu::Read32(u32 ea, u32& value)
 	const SoftTlbEntry& e = fCurRead[(ea >> 12) & (kSoftTlbSize - 1)];
 	if (e.tag == ((ea & ~0xfffu) | fSoftGen) && (ea & 0xfff) <= 0xffc) {
 		value = LoadBE32(e.host + (ea & 0xfff));
+		_TimeAccess(e.pa | (ea & 0xfff), 4, false);
 		return true;
 	}
 	u64 v;
@@ -511,6 +561,7 @@ PpcCpu::Read64(u32 ea, u64& value)
 	const SoftTlbEntry& e = fCurRead[(ea >> 12) & (kSoftTlbSize - 1)];
 	if (e.tag == ((ea & ~0xfffu) | fSoftGen) && (ea & 0xfff) <= 0xff8) {
 		value = LoadBE64(e.host + (ea & 0xfff));
+		_TimeAccess(e.pa | (ea & 0xfff), 8, false);
 		return true;
 	}
 	return _ReadSlow(ea, 8, value);
@@ -524,6 +575,7 @@ PpcCpu::Write8(u32 ea, u8 value)
 	if (e.tag == ((ea & ~0xfffu) | fSoftGen)) {
 		e.host[ea & 0xfff] = value;
 		fBus.SnoopStore(e.pa | (ea & 0xfff), 1, fConfig.index);
+		_TimeAccess(e.pa | (ea & 0xfff), 1, true);
 		return true;
 	}
 	return _WriteSlow(ea, 1, value);
@@ -537,6 +589,7 @@ PpcCpu::Write16(u32 ea, u16 value)
 	if (e.tag == ((ea & ~0xfffu) | fSoftGen) && (ea & 0xfff) <= 0xffe) {
 		StoreBE16(e.host + (ea & 0xfff), value);
 		fBus.SnoopStore(e.pa | (ea & 0xfff), 2, fConfig.index);
+		_TimeAccess(e.pa | (ea & 0xfff), 2, true);
 		return true;
 	}
 	return _WriteSlow(ea, 2, value);
@@ -550,6 +603,7 @@ PpcCpu::Write32(u32 ea, u32 value)
 	if (e.tag == ((ea & ~0xfffu) | fSoftGen) && (ea & 0xfff) <= 0xffc) {
 		StoreBE32(e.host + (ea & 0xfff), value);
 		fBus.SnoopStore(e.pa | (ea & 0xfff), 4, fConfig.index);
+		_TimeAccess(e.pa | (ea & 0xfff), 4, true);
 		return true;
 	}
 	return _WriteSlow(ea, 4, value);
@@ -563,6 +617,7 @@ PpcCpu::Write64(u32 ea, u64 value)
 	if (e.tag == ((ea & ~0xfffu) | fSoftGen) && (ea & 0xfff) <= 0xff8) {
 		StoreBE64(e.host + (ea & 0xfff), value);
 		fBus.SnoopStore(e.pa | (ea & 0xfff), 8, fConfig.index);
+		_TimeAccess(e.pa | (ea & 0xfff), 8, true);
 		return true;
 	}
 	return _WriteSlow(ea, 8, value);

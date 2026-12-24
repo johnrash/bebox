@@ -516,10 +516,20 @@ AtaDisk::_ReadNext(IdeTaskFile& task)
 	}
 	fController->SetActivity(true);
 	fController->StartTransfer(block * kSectorSize, true,
-		fController->Ticks(20));
+		_TransferTicks(fLba, block, false, !fFirstBlock));
+	fFirstBlock = false;
 	fRemaining -= block;
 	fLba += block;
 	_SetAddress(task, fLba - 1);
+}
+
+
+// How long the drive is busy with sectors.
+u64
+AtaDisk::_TransferTicks(u64 lba, u32 count, bool write, bool goesOn)
+{
+	return std::max(fController->Ticks(20), fTiming.Transfer(
+		fController->Now(), lba, count, write, fSectors, goesOn));
 }
 
 
@@ -558,12 +568,14 @@ AtaDisk::WriteBlockDone(IdeTaskFile& task)
 		return;
 	}
 	fWriteFailing = false;
+	// The sectors go to the buffer; the drive writes them all at the end.
+	fWritten += block;
 	fRemaining -= block;
 	fLba += block;
 	_SetAddress(task, fLba - 1);
 	if (fRemaining == 0) {
 		fController->CompleteCommand(kIdeStatusReady | kIdeStatusSeekComplete,
-			true, fController->Ticks(20));
+			true, _TransferTicks(fLba - fWritten, fWritten, true, false));
 		return;
 	}
 	u32 next = fCommand == 0xc5 || fCommand == 0x39
@@ -609,6 +621,8 @@ AtaDisk::Command(IdeTaskFile& task, u8 command)
 			}
 			fLba = lba;
 			fRemaining = count;
+			fWritten = 0;
+			fFirstBlock = true;
 			BB_LOG(kLogIde, kLogDebug, "%s lba %llu count %u",
 				read ? "read" : verify ? "verify" : "write",
 				(unsigned long long)lba, count);

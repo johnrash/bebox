@@ -69,6 +69,7 @@ private:
 			BPopUpMenu*			fBoardRevision;
 			BPopUpMenu*			fIoCardRevision;
 			BPopUpMenu*			fSpeed;
+			BCheckBox*			fRealTiming;
 			BTextControl*		fRomFolder;
 			BTextControl*		fBootRom;
 			BTextControl*		fHobbitKernel;

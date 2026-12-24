@@ -6,7 +6,8 @@
  * mode's choice of one host thread or two, timers destroyed while armed,
  * disk image write errors, the log's settings, frames that only pass
  * on what changed, the floppy controller (short images, the drive the
- * DOR selects, the end of the reset polling) and ISA DMA across 64 KB.
+ * DOR selects, the end of the reset polling), ISA DMA across 64 KB and
+ * real timing (the S3's engine, hard disks).
  * Copyright 2026, the BeBox emulator authors. MIT License.
  */
 #include "core/board/BootItems.h"
@@ -34,6 +35,7 @@
 #include "core/pci/ScsiDevice.h"
 #include "core/storage/CdImage.h"
 #include "core/storage/DiskImage.h"
+#include "core/storage/DiskTiming.h"
 #include "core/video/CirrusGd5434.h"
 #include "core/video/S3Vision864.h"
 
@@ -237,6 +239,67 @@ TestS3Engine()
 		&& t.Pixel(404, 200) == 0x22 && t.Pixel(411, 200) == 0x22
 		&& t.Pixel(412, 200) == 0x11, "monochrome transfer");
 }
+
+// Real timing: the drawing is there at once, and the engine's status shows
+// it busy for as long as the chip would draw.
+void
+TestS3RealTiming()
+{
+	auto fill = [](S3Test& t, int height) {
+		t.Write16(0x86e8, 0);
+		t.Write16(0x82e8, 0);
+		t.Write16(0x96e8, 99);
+		t.Write16(0xbee8, 0x0000 | (height - 1));
+		t.fIo.Write(0xa6e8, 0x5a, 1);
+		t.Write16(0xbae8, 0x27);
+		t.Write16(0x9ae8, 0x40b3);
+	};
+	auto busy = [](S3Test& t) {
+		return (t.fIo.Read(0x9ae8, 2) & 0x0200) != 0;
+	};
+	S3Test plain;
+	fill(plain, 100);
+	Check(!busy(plain), "S3: idle at once without real timing");
+
+	S3Test t;
+	t.fCard.SetRealTiming(true);
+	fill(t, 100);
+	Check(t.Pixel(99, 99) == 0x5a, "S3 real timing: drawn at once");
+	Check(busy(t), "S3 real timing: busy after a fill");
+	t.fScheduler.SetNow(264);
+	Check(busy(t), "S3 real timing: still busy after 1 us");
+	t.fScheduler.SetNow(2640000);
+	Check(!busy(t), "S3 real timing: idle after 10 ms");
+}
+
+
+void
+TestDiskTiming()
+{
+	const u64 kSecond = 264000000;
+	const u64 kTotal = 2000000;
+	DiskTiming off;
+	Check(!off.IsEnabled() && off.Transfer(0, 1000, 8, false, kTotal) == 0,
+		"disk timing: none until enabled");
+
+	DiskTiming disk;
+	disk.Enable(kSecond);
+	u64 now = disk.Transfer(0, 0, 128, false, kTotal);
+	u64 next = disk.Transfer(now, 128, 128, false, kTotal);
+	u64 far = disk.Transfer(now + next, 1500000, 8, false, kTotal);
+	Check(far > kSecond / 100 && far < kSecond / 25,
+		"disk timing: a long seek takes 10 to 40 ms");
+
+	// 4 MB in a row
+	DiskTiming stream;
+	stream.Enable(kSecond);
+	now = 0;
+	for (u64 lba = 0; lba < 8192; lba += 128)
+		now += stream.Transfer(now, lba, 128, false, kTotal);
+	double rate = 8192 * 512 / (now / (double)kSecond) / 1e6;
+	Check(rate > 3 && rate < 4.7, "disk timing: 3 to 4.7 MB/s in a row");
+}
+
 
 class FrameCapture : public VideoSink {
 public:
@@ -1744,6 +1807,8 @@ main()
 	TestNe2000();
 	TestS3Dac();
 	TestS3Engine();
+	TestS3RealTiming();
+	TestDiskTiming();
 	TestS3Cursor();
 	TestVgaTextRows();
 	TestChangedLines();

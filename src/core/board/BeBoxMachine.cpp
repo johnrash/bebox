@@ -240,8 +240,10 @@ BeBoxMachine::Init(std::string& error)
 			fConfig.ideImage[unit], fConfig.ideReadOnly[unit], error);
 		if (!image)
 			return false;
-		fIde->AttachDevice(unit,
-			std::unique_ptr<IdeDevice>(new AtaDisk(std::move(image))));
+		std::unique_ptr<AtaDisk> disk(new AtaDisk(std::move(image)));
+		if (fConfig.realTiming)
+			disk->EnableTiming(fTicksPerSecond);
+		fIde->AttachDevice(unit, std::move(disk));
 	}
 
 	fFloppy.reset(new Fdc82077(fScheduler, fTicksPerSecond, fSio->Dma()));
@@ -300,8 +302,10 @@ BeBoxMachine::Init(std::string& error)
 				target.readOnly, error);
 			if (!image)
 				return false;
-			std::unique_ptr<ScsiDevice> disk(new ScsiDisk(std::move(image),
+			std::unique_ptr<ScsiDisk> disk(new ScsiDisk(std::move(image),
 				"QUANTUM", "FIREBALL1080S"));
+			if (fConfig.realTiming)
+				disk->EnableTiming(fScheduler, fTicksPerSecond);
 			disk->SetActivityCallback([this](bool) {
 				fBoard->NoteDiskActivity();
 			});
@@ -330,11 +334,13 @@ BeBoxMachine::Init(std::string& error)
 		fCirrus.reset(new CirrusGd5434(*fBus, *fIo, fScheduler,
 			fTicksPerSecond, vram));
 		fPci->Attach(13, fCirrus.get());
+		fCirrus->SetRealTiming(fConfig.realTiming);
 		fVideo = fCirrus.get();
 	} else if (fConfig.videoCard == MachineConfig::kVideoS3Vision864) {
 		fS3.reset(new S3Vision864(*fBus, *fIo, fScheduler, fTicksPerSecond,
 			vram));
 		fPci->Attach(13, fS3.get());
+		fS3->SetRealTiming(fConfig.realTiming);
 		fVideo = fS3.get();
 	}
 
@@ -364,11 +370,17 @@ BeBoxMachine::Init(std::string& error)
 		cpuConfig.ticksPerInstruction = std::max<u32>(1,
 			ticksPerCycle * fConfig.cpiPercent / 100);
 		cpuConfig.ticksPerTimebase = 4 * fTicksPerBusCycle;
+		cpuConfig.ticksPerBusClock = fConfig.realTiming ? fTicksPerBusCycle
+			: 0;
 		// A processor runs up to a time slice behind the other.
 		if (fConfig.cpuCount > 1)
 			cpuConfig.timebaseWindow = (u32)std::max<u64>(1,
 				4 * fQuantum / cpuConfig.ticksPerTimebase);
 		fCpus.emplace_back(new PpcCpu(*fBus, cpuConfig));
+	}
+	if (fConfig.realTiming && fCpus.size() == 2) {
+		fCpus[0]->SetCachePeer(fCpus[1].get());
+		fCpus[1]->SetCachePeer(fCpus[0].get());
 	}
 	fBoard->AttachCpus(fCpus[0].get(), fCpus.size() > 1 ? fCpus[1].get()
 		: nullptr);

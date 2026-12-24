@@ -184,6 +184,15 @@ private:
 };
 
 
+// Explains the controls above it. The lines are broken by hand: a wrapping
+// text view would not tell the layout how high it gets.
+static BStringView*
+Note(const char* text)
+{
+	return new BStringView("note", text);
+}
+
+
 PrefsWindow::PrefsWindow(Settings& settings, BMessenger target)
 	:
 	BWindow(BRect(100, 100, 760, 560), "BeBox preferences",
@@ -228,8 +237,10 @@ PrefsWindow::PrefsWindow(Settings& settings, BMessenger target)
 	BButton* ok = new BButton("OK", new BMessage(kMsgOk));
 	BButton* cancel = new BButton("Cancel", new BMessage(kMsgCancel));
 	BString profileNote;
-	profileNote.SetToFormat("The profile \"%s\"; Keyboard & mouse and the "
-		"LEDs are the same in all profiles.", fSettings.profile.String());
+	profileNote.SetToFormat("You are editing the profile \"%s\".\n"
+		"Keyboard, mouse and LED settings apply to all profiles.\n"
+		"Hardware changes restart the BeBox. Changing a floppy or CD does "
+		"not.", fSettings.profile.String());
 	BLayoutBuilder::Group<>(this, B_VERTICAL)
 		.SetInsets(B_USE_WINDOW_SPACING)
 		.AddGroup(B_HORIZONTAL)
@@ -238,11 +249,7 @@ PrefsWindow::PrefsWindow(Settings& settings, BMessenger target)
 		.End()
 		.Add(new BSeparatorView(B_HORIZONTAL))
 		.AddGroup(B_HORIZONTAL)
-			.AddGroup(B_VERTICAL, 0)
-				.Add(new BStringView("profile", profileNote.String()))
-				.Add(new BStringView("note", "Changes to the hardware "
-					"restart the machine (not a new floppy or CD)."))
-			.End()
+			.Add(Note(profileNote.String()))
 			.AddGlue()
 			.Add(cancel)
 			.Add(ok)
@@ -313,6 +320,8 @@ PrefsWindow::_MachinePage()
 	static const int32 kSpeedValues[] = { 50, 100, 200, 0 };
 	BMenuField* speed = _PopUp("Speed:", kSpeeds, kSpeedValues, 4,
 		fSettings.speedLimit, &fSpeed);
+	fRealTiming = new BCheckBox("Match the speed of real BeBox hardware");
+	fRealTiming->SetValue(machine.realTiming);
 
 	BView* page = new BView("machine", 0);
 	BLayoutBuilder::Grid<>(page)
@@ -323,14 +332,15 @@ PrefsWindow::_MachinePage()
 		.AddMenuField(revision, 0, 3)
 		.AddMenuField(ioCard, 0, 4)
 		.AddMenuField(speed, 0, 5)
-		.Add(new BStringView("speed", "The processors' speed: BeOS's clock "
-			"and timers keep real time also when they run faster."), 0, 6,
-			2)
-		.Add(new BStringView("hobbit", "The Hobbit prototype takes the "
-			"memory sizes its kernel knows (4 to 32 MB)."), 0, 7, 2)
-		.Add(new BStringView("hobbit2", "Motherboard and I/O card are "
-			"BeBox options."), 0, 8, 2)
-		.AddGlue(0, 9, 2);
+		.Add(Note("Sets how fast the processors run. The BeOS clock keeps "
+			"correct time at any speed."), 0, 6, 2)
+		.Add(fRealTiming, 0, 7, 2)
+		.Add(Note("Slows memory, graphics and disks to about the speed of a "
+			"real BeBox.\nTurn this off for the best performance."), 0, 8, 2)
+		.Add(Note("The Hobbit prototype supports 4 to 32 MB of memory. It "
+			"ignores the Motherboard,\nI/O card and hardware speed "
+			"settings."), 0, 9, 2)
+		.AddGlue(0, 10, 2);
 	return page;
 }
 
@@ -368,31 +378,29 @@ PrefsWindow::_RomPage()
 			.AddTextControl(fBootRom, 0, 1)
 			.Add(chooseImage, 2, 1)
 		.End()
-		.Add(new BStringView("roms", "The folder holds bootnub.rom and "
-			"bootmain.rom from a BeBox."))
-		.Add(new BStringView("image", "A boot ROM image replaces "
-			"bootmain.rom: BeOS AA and later need one. Choose"))
-		.Add(new BStringView("image2", "a bebox_bootmain.image, or a BeOS "
-			"PowerPC CD image (PR2, R3, R4.5) to copy it from."))
+		.Add(Note("The ROM folder must contain bootnub.rom and bootmain.rom "
+			"from a BeBox."))
+		.Add(Note("BeOS Advanced Access and later need a newer boot ROM. "
+			"Choose a\nbebox_bootmain.image file, or a BeOS PowerPC CD image "
+			"(PR2, R3 or R4.5)\nto copy it from. It is used instead of "
+			"bootmain.rom."))
 		.AddStrut(B_USE_DEFAULT_SPACING)
 		.AddGroup(B_HORIZONTAL)
 			.Add(resetFlash)
 			.Add(clearNvram)
 			.AddGlue()
 		.End()
-		.Add(new BStringView("flash", "The flash holds the boot ROM (and "
-			"upgrades installed by BeOS); the NVRAM the boot preferences."))
+		.Add(Note("The flash stores the boot ROM and any updates BeOS "
+			"installs.\nThe NVRAM stores the boot preferences."))
 		.AddStrut(B_USE_DEFAULT_SPACING)
 		.AddGrid()
 			.AddTextControl(fHobbitKernel, 0, 0)
 			.Add(chooseKernel, 2, 0)
 		.End()
-		.Add(new BStringView("hobbit", "No boot ROM of the Hobbit prototype "
-			"survives: the emulator starts"))
-		.Add(new BStringView("hobbit2", "/system/kernel of the boot disk (the "
-			"floppy, else the first SCSI disk),"))
-		.Add(new BStringView("hobbit3", "or this kernel file when one is "
-			"chosen."))
+		.Add(Note("The Hobbit prototype has no boot ROM, so the emulator "
+			"loads the kernel directly.\nLeave this empty to use "
+			"/system/kernel from the floppy or, without a floppy,\nfrom the "
+			"first SCSI disk."))
 		.AddGlue();
 	return page;
 }
@@ -496,13 +504,13 @@ PrefsWindow::_StoragePage()
 	BButton* newDisk = new BButton("New disk image" B_UTF8_ELLIPSIS,
 		new BMessage(kMsgNewDisk));
 	grid->AddView(newDisk, 2, row + 1);
-	grid->AddView(new BStringView("hint", "Disk images: raw, or QCOW2 "
-		"(grows as it is used). CD-ROMs: ISO, BIN/CUE."), 0, row + 2, 5);
-	grid->AddView(new BStringView("share", "Shared folder: a Haiku folder "
-		"BeOS sees as a disk (Advanced Access and later);"), 0, row + 3, 5);
-	grid->AddView(new BStringView("share2", "BeOS's changes come back to "
-		"the folder when BeOS is shut down."), 0, row + 4, 5);
-	grid->AddItem(BSpaceLayoutItem::CreateGlue(), 0, row + 5, 5);
+	grid->AddView(Note("Disks can be raw or QCOW2 images. QCOW2 files start "
+		"small and grow as needed.\nCD-ROMs can be ISO or BIN/CUE images."),
+		0, row + 2, 5);
+	grid->AddView(Note("A shared folder appears in BeOS as a disk (Advanced "
+		"Access or later). Changes made in\nBeOS are copied back to the "
+		"folder when BeOS shuts down."), 0, row + 3, 5);
+	grid->AddItem(BSpaceLayoutItem::CreateGlue(), 0, row + 4, 5);
 	return page;
 }
 
@@ -510,7 +518,7 @@ PrefsWindow::_StoragePage()
 BView*
 PrefsWindow::_SoundPage()
 {
-	fSound = new BCheckBox("Play the sound output (CS4231A codec)");
+	fSound = new BCheckBox("Play sound");
 	fSound->SetValue(fSettings.soundEnabled);
 	fVolume = new BSlider("volume", "Volume", nullptr, 0, 100,
 		B_HORIZONTAL);
@@ -546,7 +554,8 @@ PrefsWindow::_InputPage()
 	fMouseSpeed->SetLimitLabels("Slow", "Fast");
 	fSwapButtons = new BCheckBox("Swap the left and right mouse buttons");
 	fSwapButtons->SetValue(fSettings.swapMouseButtons);
-	fCaptureOnClick = new BCheckBox("Clicking the screen captures the mouse");
+	fCaptureOnClick = new BCheckBox("Capture the mouse when I click the "
+		"BeBox screen");
 	fCaptureOnClick->SetValue(fSettings.captureOnClick);
 
 	BView* page = new BView("input", 0);
@@ -555,10 +564,9 @@ PrefsWindow::_InputPage()
 		.AddGrid()
 			.AddMenuField(hostKey, 0, 0)
 		.End()
-		.Add(new BStringView("keys", "While the window is active, all other "
-			"keys go to the BeBox."))
-		.Add(new BStringView("release", "The release key also captures the "
-			"mouse again."))
+		.Add(Note("Press the mouse release key to free the mouse, and press "
+			"it again to capture it.\nAll other keys go to the BeBox while "
+			"its window is active."))
 		.AddStrut(B_USE_DEFAULT_SPACING)
 		.Add(fMouseSpeed)
 		.Add(fSwapButtons)
@@ -573,7 +581,8 @@ PrefsWindow::_InputPage()
 BView*
 PrefsWindow::_NetworkPage()
 {
-	fEthernet = new BCheckBox("Ethernet card (NE2000 compatible, ISA)");
+	fEthernet = new BCheckBox("Enable the Ethernet card (NE2000 compatible, "
+		"ISA)");
 	fEthernet->SetValue(fSettings.ethernet);
 	static const char* const kPorts[] = { "220", "240", "280", "2A0", "2C0",
 		"300", "320", "340", "3C0" };
@@ -589,8 +598,9 @@ PrefsWindow::_NetworkPage()
 		fSettings.macAddress.String(), nullptr);
 	fPortForwards = new BTextControl("Forwarded host ports:",
 		fSettings.portForwards.String(), nullptr);
-	fPortForwards->SetToolTip("Host ports that reach the BeBox, e.g. "
-		"\"tcp:2121:21, tcp:2323:23\" (host port:BeBox port)");
+	fPortForwards->SetToolTip("Lets other programs connect to the BeBox "
+		"through ports on this computer.\nEnter host port:BeBox port pairs, "
+		"for example \"tcp:2121:21, tcp:2323:23\".");
 
 	BView* page = new BView("network", 0);
 	BLayoutBuilder::Group<>(page, B_VERTICAL)
@@ -603,14 +613,15 @@ PrefsWindow::_NetworkPage()
 			.AddTextControl(fPortForwards, 0, 3)
 		.End()
 		.AddStrut(B_USE_DEFAULT_SPACING)
-		.Add(new BStringView("net1", "The BeBox is on a private network "
-			"behind the host (NAT). In BeOS's Network"))
-		.Add(new BStringView("net2", "preferences, add a \"Novell NE2000 "
-			"compatible adapter (ISA)\" with this port"))
-		.Add(new BStringView("net3", "and IRQ, and use DHCP (R4.5) or "
-			"IP 10.0.2.15, mask 255.255.255.0,"))
-		.Add(new BStringView("net4", "gateway 10.0.2.2 and DNS 10.0.2.3. "
-			"The host is 10.0.2.2."))
+		.Add(Note("The BeBox shares this computer's network connection "
+			"through a private network (NAT)."))
+		.Add(Note("To set it up in BeOS, open Network preferences and add a "
+			"\"Novell NE2000\ncompatible adapter (ISA)\" with the I/O port "
+			"and IRQ above."))
+		.Add(Note("In R4.5, use DHCP. Otherwise enter IP address 10.0.2.15, "
+			"subnet mask\n255.255.255.0, gateway 10.0.2.2 and DNS server "
+			"10.0.2.3."))
+		.Add(Note("From BeOS, this computer is at 10.0.2.2."))
 		.AddGlue();
 	return page;
 }
@@ -634,11 +645,11 @@ PrefsWindow::_GamePortsPage()
 		.SetInsets(B_USE_DEFAULT_SPACING, 0, 0, 0)
 		.AddGrid(grid)
 		.End()
-		.Add(new BStringView("ports", "Sticks 1 and 2 are on the upper game "
-			"port, 3 and 4 on the lower one."))
-		.Add(new BStringView("count", devices.empty()
+		.Add(Note("Sticks 1 and 2 use the upper game port. Sticks 3 and 4 "
+			"use the lower one."))
+		.Add(Note(devices.empty()
 			? "No joysticks are connected to this computer."
-			: "Joysticks connected to this computer are listed."))
+			: "Choose from the joysticks connected to this computer."))
 		.AddGlue();
 	for (int i = 0; i < 4; i++) {
 		fJoystick[i] = new BPopUpMenu("joystick");
@@ -700,9 +711,9 @@ PrefsWindow::_SerialPage()
 		grid->AddView(kind, 1, i);
 		grid->AddView(fSerial[i], 2, i);
 	}
-	grid->AddView(new BStringView("hint", "Serial 4 carries the kernel's "
-		"debug output (Machine \xe2\x96\xb8 Restart with debug output)."),
-		0, 4, 3);
+	grid->AddView(Note("Serial 4 shows debug messages from the BeOS kernel. "
+		"To turn them on,\nchoose Machine \xe2\x96\xb8 Restart with debug "
+		"output."), 0, 4, 3);
 	grid->AddItem(BSpaceLayoutItem::CreateGlue(), 0, 5, 3);
 	return page;
 }
@@ -722,7 +733,7 @@ PrefsWindow::_AdvancedPage()
 	static const int32 kCpiValues[] = { 50, 100, 150, 200 };
 	BMenuField* cpi = _PopUp("Cycles per instruction:", kCpis, kCpiValues,
 		4, machine.cpiPercent, &fCpi);
-	fThreads = new BCheckBox("Run each processor on a host core of its own");
+	fThreads = new BCheckBox("Run each processor on its own core");
 	fThreads->SetValue(machine.threadPerCpu);
 
 	BView* page = new BView("advanced", 0);
@@ -731,10 +742,10 @@ PrefsWindow::_AdvancedPage()
 		.AddMenuField(quantum, 0, 0)
 		.AddMenuField(cpi, 0, 1)
 		.Add(fThreads, 1, 2)
-		.Add(new BStringView("hint", "The processors run in slices of "
-			"emulated time; shorter slices are more exact."), 0, 3, 2)
-		.Add(new BStringView("hint2", "On cores of their own, both run at "
-			"once when both are busy (up to twice as fast)."), 0, 4, 2)
+		.Add(Note("The two processors take turns in short time slices. "
+			"Shorter slices are\nmore accurate but slower."), 0, 3, 2)
+		.Add(Note("Giving each processor its own core can be up to twice as "
+			"fast when both are busy."), 0, 4, 2)
 		.AddGlue(0, 5, 2);
 	return page;
 }
@@ -943,6 +954,7 @@ PrefsWindow::_Apply()
 	machine.quantumUs = _Selected(fQuantum);
 	machine.cpiPercent = _Selected(fCpi);
 	machine.threadPerCpu = fThreads->Value() != 0;
+	machine.realTiming = fRealTiming->Value() != 0;
 	for (int i = 0; i < 2; i++) {
 		machine.ideImage[i] = fIde[i]->Text();
 		machine.ideReadOnly[i] = fIdeReadOnly[i]->Value() != 0;
@@ -974,6 +986,7 @@ PrefsWindow::_Apply()
 		|| machine.quantumUs != old.quantumUs
 		|| machine.cpiPercent != old.cpiPercent
 		|| machine.threadPerCpu != old.threadPerCpu
+		|| machine.realTiming != old.realTiming
 		|| machine.hobbitKernelPath != old.hobbitKernelPath
 		|| romDirectory != fSettings.romDirectory || resetFlash;
 	for (int i = 0; i < 2; i++) {

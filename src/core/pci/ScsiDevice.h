@@ -11,6 +11,7 @@
 
 #include "../Types.h"
 #include "../board/Scheduler.h"
+#include "../storage/DiskTiming.h"
 
 #include <functional>
 #include <memory>
@@ -35,6 +36,7 @@ struct ScsiCommand {
 	std::vector<u8> dataIn;		// device -> initiator
 	u32 dataOutLength = 0;		// initiator -> device
 	u8 status = kScsiStatusGood;
+	u64 busyTicks = 0;			// the device works before it answers
 };
 
 class ScsiDevice {
@@ -84,6 +86,12 @@ public:
 									const std::string& vendor,
 									const std::string& product);
 
+			// Seeks, rotation and transfers take time.
+			void				EnableTiming(Scheduler& scheduler,
+									u64 ticksPerSecond)
+									{ fScheduler = &scheduler;
+									  fTiming.Enable(ticksPerSecond); }
+
 	virtual	const char*			Kind() const { return "disk"; }
 
 protected:
@@ -99,6 +107,8 @@ private:
 			std::unique_ptr<DiskImage> fImage;
 			std::string			fVendor;
 			std::string			fProduct;
+			Scheduler*			fScheduler = nullptr;
+			DiskTiming			fTiming;
 			u64					fWriteLba;
 			bool				fWriteFailing;	// logged once until it works
 };
