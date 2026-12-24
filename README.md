@@ -249,10 +249,9 @@ half as long on the 133 MHz one (a third on the 200 MHz prototype).
   processors give back their extra speed first; at a real BeBox's speed
   the whole machine runs slower for a moment and catches up (the sound
   output then keeps more in reserve).
-- **Memory, graphics and disks as slow as a real BeBox's** (**Preferences >
-  Machine**, on by default) makes slow instructions, memory, the video
-  card's drawing engine and the hard disks take about as long as in a real
-  BeBox. It is tuned against a real 133 MHz BeBox's results in the
+- **Match the speed of real BeBox hardware** (**Preferences > Machine**, on
+  by default) makes slow instructions, memory, the video card's drawing
+  engine and the hard disks take about as long as in a real BeBox. It is tuned against a real 133 MHz BeBox's results in the
   BeRometer benchmark: most of them come within 30%. Drawing text and
   creating files are still faster than on the real machine. Turn it off
   for a faster BeBox; the change restarts the machine. The Hobbit prototype
