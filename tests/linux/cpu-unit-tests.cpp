@@ -7,6 +7,7 @@
  *    with small time slices.
  *  - the floating point arithmetic instructions' fast path against their
  *    general path, on random operands.
+ *  - real timing: cache hits, misses and lines moving between two CPUs.
  *
  * usage: cpu-unit-tests <dir with systest.bin and smptest.bin>
  */
@@ -255,6 +256,70 @@ TimebaseTests()
 }
 
 
+// Real timing: what loads and stores cost with the caches' tags, with one
+// processor's lines leaving the other one's cache.
+static void
+RealTimingTests()
+{
+	printf("== real timing\n");
+	std::vector<u8> ram(1 << 20, 0);
+	PhysBus bus;
+	bus.MapMemory(0, (u32)ram.size(), ram.data(), true);
+	PpcCpu::Config config0;
+	config0.index = 0;
+	config0.model = PpcCpu::kPpc603e;
+	config0.ticksPerBusClock = 8;
+	PpcCpu::Config config1 = config0;
+	config1.index = 1;
+	PpcCpu cpu0(bus, config0);
+	PpcCpu cpu1(bus, config1);
+	cpu0.SetCachePeer(&cpu1);
+	cpu1.SetCachePeer(&cpu0);
+	for (PpcCpu* cpu : { &cpu0, &cpu1 }) {
+		cpu->SetMsr(MSR_ME);
+		cpu->WriteSpr(SPR_HID0, HID0_DCE);
+	}
+	auto load = [](PpcCpu& cpu, u32 address) {
+		u64 start = cpu.Now();
+		u32 value;
+		cpu.Read32(address, value);
+		return cpu.Now() - start;
+	};
+	auto store = [](PpcCpu& cpu, u32 address) {
+		u64 start = cpu.Now();
+		cpu.Write32(address, 1);
+		return cpu.Now() - start;
+	};
+
+	u64 miss = load(cpu0, 0x1000);
+	Expect(miss > 0, "a load that misses takes time");
+	Expect(load(cpu0, 0x101c) == 0, "the rest of its line does not");
+	Expect(load(cpu0, 0x1020) == miss, "the next line does");
+
+	// Four ways, 4 KB apart: a fifth line replaces the oldest.
+	for (u32 way = 1; way < 4; way++)
+		load(cpu0, 0x1000 + way * 0x1000);
+	Expect(load(cpu0, 0x1000) == 0, "four lines of a set fit");
+	load(cpu0, 0x5000);
+	Expect(load(cpu0, 0x1000) == 0, "the recently used line stays");
+	Expect(load(cpu0, 0x2000) == miss, "the oldest one is gone");
+
+	// No shared lines.
+	load(cpu0, 0x8040);
+	Expect(load(cpu1, 0x8040) == miss, "the other processor misses");
+	Expect(load(cpu0, 0x8040) == miss, "and took the line");
+	Expect(store(cpu0, 0x8040) == 0, "a store hits");
+	Expect(load(cpu1, 0x8040) > miss,
+		"a line the other one modified is written back first");
+
+	PpcCpu::Config plain;
+	PpcCpu fast(bus, plain);
+	fast.SetMsr(MSR_ME);
+	fast.WriteSpr(SPR_HID0, HID0_DCE);
+	Expect(load(fast, 0x1000) == 0, "no time without real timing");
+}
+
+
 // An operand for the floating point tests: all exponents, single precision
 // values, small integers, values near the fast path's limits and the
 // range's ends, denormals, zeros, infinities and NaNs.
@@ -403,6 +468,7 @@ main(int argc, char** argv)
 	for (int i = 0; i < 5; i++)
 		ThreadedSmpTests(dir);
 	TimebaseTests();
+	RealTimingTests();
 	FastArithmeticTests();
 	printf("%d checks, %d failures\n", sChecks, sFailures);
 	return sFailures == 0 ? 0 : 1;

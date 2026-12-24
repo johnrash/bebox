@@ -249,6 +249,14 @@ half as long on the 133 MHz one (a third on the 200 MHz prototype).
   processors give back their extra speed first; at a real BeBox's speed
   the whole machine runs slower for a moment and catches up (the sound
   output then keeps more in reserve).
+- **Memory, graphics and disks as slow as a real BeBox's** (**Preferences >
+  Machine**, on by default) makes slow instructions, memory, the video
+  card's drawing engine and the hard disks take about as long as in a real
+  BeBox. It is tuned against a real 133 MHz BeBox's results in the
+  BeRometer benchmark: most of them come within 30%. Drawing text and
+  creating files are still faster than on the real machine. Turn it off
+  for a faster BeBox; the change restarts the machine. The Hobbit prototype
+  does not use it.
 - **Tools > Serial console** shows a serial port connected to a console.
 - **View** shows the screen at actual or double size or fitted to the
   window, and shows or hides the LEDs. **Full screen** (or the host key
@@ -358,7 +366,9 @@ Terminal.
 
 `bebox-headless` runs a machine without a window, for tests and debugging:
 serial ports to files or TCP, scripted keys and mouse clicks, screenshots,
-instruction traces, memory dumps and watches, and profiling (`--stats`:
+instruction traces, memory dumps and watches, a real BeBox's memory,
+graphics and disk speeds (`--real-timing`, off by default here), and
+profiling (`--stats`:
 where the host's time goes and what the processors' slow paths did;
 `--profile`: the emulator's functions that take the time, on Linux). `bebox-headless --help` lists
 the options.
