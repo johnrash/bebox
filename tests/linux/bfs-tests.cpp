@@ -558,6 +558,69 @@ TestSharedFolderTemporary(const std::string& work)
 }
 
 
+// A volume left from an earlier session whose snapshot cannot be read is
+// neither synced nor replaced: power on reports it and keeps both.
+void
+TestSharedFolderBadSnapshot(const std::string& work)
+{
+	std::string folder = work + "/badsnapshot";
+	std::string image = work + "/badsnapshot.qcow2";
+	system(("rm -rf '" + folder + "' '" + image + "' '" + image
+		+ ".snapshot'").c_str());
+	mkdir(folder.c_str(), 0755);
+	WriteText(folder + "/a.txt", "alpha");
+	std::string report, error;
+	{
+		SharedFolder share(folder, image);
+		Check(share.Prepare(report, error), "bad snapshot: volume built");
+	}
+	// BeOS added a file, then the snapshot got damaged
+	BfsWriter::Node root;
+	root.directory = true;
+	root.name = "badsnapshot";
+	root.children.push_back(TextNode("a.txt", "alpha"));
+	root.children.push_back(TextNode("new.txt", "made in BeOS"));
+	{
+		std::unique_ptr<DiskImage> disk = DiskImage::Open(image, false,
+			error);
+		Check(disk && BfsWriter::Write([&disk](u64 offset, const void* buffer,
+				size_t length) {
+				return disk->Write(offset, buffer, length);
+			}, disk->Size(), "badsnapshot", root, error),
+			"bad snapshot: volume changed");
+	}
+	WriteText(image + ".snapshot", "garbage");
+
+	SharedFolder share(folder, image);
+	bool prepared = share.Prepare(report, error);
+	Check(!prepared && error.find(".snapshot") != std::string::npos,
+		"bad snapshot: power on reports it (" + error + ")");
+	Check(ReadText(image + ".snapshot") == "garbage",
+		"bad snapshot: the snapshot kept");
+	std::unique_ptr<DiskImage> disk = DiskImage::Open(image, true, error);
+	bool kept = false;
+	if (disk) {
+		BfsReader reader([&disk](u64 offset, void* buffer, size_t length) {
+			return disk->Read(offset, buffer, length);
+		});
+		std::vector<u64> volumes = reader.FindVolumes(std::vector<u64>());
+		std::vector<u8> data;
+		kept = !volumes.empty() && reader.Mount(volumes[0])
+			&& reader.ReadFile("/new.txt", data, error)
+			&& std::string(data.begin(), data.end()) == "made in BeOS";
+	}
+	Check(kept, "bad snapshot: BeOS's change still on the volume");
+	Check(!Exists(folder + "/new.txt"), "bad snapshot: nothing synced");
+
+	// the way out the message gives: delete the snapshot
+	disk.reset();
+	unlink((image + ".snapshot").c_str());
+	SharedFolder again(folder, image);
+	Check(again.Prepare(report, error) && Exists(image + ".snapshot"),
+		"bad snapshot: shared again once the snapshot is deleted");
+}
+
+
 // A superblock whose inode size is not the block size (damaged, or
 // written by someone else than BFS) is not mounted: the reader's inode
 // buffers are a block long.
@@ -738,6 +801,7 @@ main(int argc, char** argv)
 	TestSharedFolderFailures(work);
 	TestSharedFolderNames(work);
 	TestSharedFolderTemporary(work);
+	TestSharedFolderBadSnapshot(work);
 
 	printf("%d failures\n", sFailures);
 	return sFailures == 0 ? 0 : 1;

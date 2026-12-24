@@ -431,7 +431,9 @@ SharedFolder::_SaveSnapshot()
 			(unsigned long long)record.bfsSize,
 			(unsigned long long)record.attributesHash);
 	}
-	bool ok = !ferror(file);
+	// on the disk before it replaces the old one (a host crash leaves
+	// one or the other, not an empty file)
+	bool ok = fflush(file) == 0 && !ferror(file) && fsync(fileno(file)) == 0;
 	ok = fclose(file) == 0 && ok;
 	if (!ok || rename(temporary.c_str(), path.c_str()) != 0) {
 		unlink(temporary.c_str());
@@ -501,6 +503,20 @@ SharedFolder::Prepare(std::string& report, std::string& error)
 	bool leftOver = stat((fImage + ".snapshot").c_str(), &st) == 0
 		&& stat(fImage.c_str(), &st) == 0;
 	if (leftOver) {
+		if (!_LoadSnapshot()) {
+			// Without the snapshot the volume cannot be synced, and a new
+			// one would replace BeOS's changes on it: both are kept, and
+			// the folder is not shared until the user decides.
+			error = "The record of the shared folder " + fFolder + " ("
+				+ fImage + ".snapshot) cannot be read, so the changes BeOS "
+				"made on its volume (" + fImage + ") cannot be copied to the "
+				"folder. Both files are kept and the folder is not shared "
+				"this time. To get the changes, copy them from the volume "
+				"(bebox-img ls and bebox-img extract read it). To share the "
+				"folder again and drop the changes not yet copied, delete "
+				+ fImage + ".snapshot.";
+			return false;
+		}
 		std::string syncReport;
 		std::string syncError;
 		if (!Sync(syncReport, syncError)) {
