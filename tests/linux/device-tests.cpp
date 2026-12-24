@@ -22,6 +22,7 @@
 #include "core/host/VideoSink.h"
 #include "core/isa/Dma8237.h"
 #include "core/isa/Fdc82077.h"
+#include "core/isa/IdeController.h"
 #include "core/isa/JoystickAdc.h"
 #include "core/isa/Kbc8042.h"
 #include "core/isa/Pic8259.h"
@@ -1312,6 +1313,49 @@ TestDiskWriteErrors()
 }
 
 
+// FLUSH CACHE and FLUSH CACHE EXT flush the ATA disk's image; a flush
+// that fails ends the command with an error (aborted).
+void
+TestAtaFlush()
+{
+	Scheduler scheduler;
+	u64 now = 0;
+	IdeController ide(scheduler, 1000);
+	FailingImage* image = new FailingImage;
+	image->failing = false;
+	ide.AttachDevice(0, std::unique_ptr<IdeDevice>(
+		new AtaDisk(std::unique_ptr<DiskImage>(image))));
+	ide.Reset();
+	auto flush = [&](u8 command) {
+		ide.IoWrite(0x1f6, 0xe0, 1);
+		ide.IoWrite(0x1f7, command, 1);
+		now += 1000;
+		scheduler.SetNow(now);
+		scheduler.RunDue(now);
+		u8 status = (u8)ide.IoRead(0x1f7, 1);
+		u8 error = (u8)ide.IoRead(0x1f1, 1);
+		return (u16)(status << 8 | error);
+	};
+	u16 cache = flush(0xe7);
+	u16 cacheExt = flush(0xea);
+	Check((cache >> 8 & (kIdeStatusBusy | kIdeStatusError)) == 0
+		&& (cacheExt >> 8 & (kIdeStatusBusy | kIdeStatusError)) == 0
+		&& image->flushes == 2, "ATA flush: the image flushed");
+	image->failing = true;
+	Log::SetSink(StorageErrorSink, nullptr);
+	sStorageErrors.clear();
+	cache = flush(0xe7);
+	cacheExt = flush(0xea);
+	Log::SetSink(nullptr, nullptr);
+	Check((cache >> 8 & (kIdeStatusBusy | kIdeStatusError))
+			== kIdeStatusError && (cache & 0xff) == kIdeErrorAbort
+		&& (cacheExt >> 8 & (kIdeStatusBusy | kIdeStatusError))
+			== kIdeStatusError && (cacheExt & 0xff) == kIdeErrorAbort
+		&& sStorageErrors.size() == 2,
+		"ATA flush: a failed flush is reported (status ERR, error ABRT)");
+}
+
+
 // SYNCHRONIZE CACHE flushes the disk image; a flush that fails is a write
 // error (medium error, write error). A CD-ROM has nothing to flush.
 void
@@ -1863,6 +1907,7 @@ main()
 	TestScsiSelectionTimeout();
 	TestScsiDiskGeometry();
 	TestScsiSynchronizeCache();
+	TestAtaFlush();
 	TestPicPoll();
 	TestPicPollCascade();
 	TestPciNoOptionRom();
