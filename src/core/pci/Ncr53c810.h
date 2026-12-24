@@ -80,6 +80,7 @@ private:
 			bool				_TargetSend(u8& byte);
 			void				_TargetAckReleased();
 			void				_Disconnect();
+			void				_TargetWorks();
 
 			// SCRIPTS
 			void				_Start();
@@ -144,6 +145,7 @@ private:
 			bool				fDisconnectAfterMessage;
 			bool				fCommandReceived;
 			u32					fCdbExpected;
+			u64					fTargetReady;	// the target works until
 			size_t				fDataPosition;
 			std::vector<u8>		fDataOut;
 };

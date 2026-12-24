@@ -205,6 +205,8 @@ S3Vision864::Reset()
 	memset(&fTransfer, 0, sizeof(fTransfer));
 	fTransferBytes = 0;
 	fTransferCount = 0;
+	fEngineReady = 0;
+	fQueued = 0;
 	fConfig[4] = 0;
 	_UpdateMappings();
 }
@@ -636,8 +638,7 @@ S3Vision864::_EngineRead(u32 port, int size)
 		case 0x92e8: value = fEngine.errTerm; break;
 		case 0x96e8: value = fEngine.majAxis; break;
 		case 0x9ae8:
-			// FIFO empty, engine idle
-			value = 0x0400;
+			value = _EngineStatus();
 			break;
 		case 0xa2e8:
 			value = size == 4 ? fEngine.bkgdColor
@@ -684,6 +685,11 @@ S3Vision864::_EngineWrite(u32 port, u32 value, int size)
 		_EngineWrite8(port, (u8)value);
 		return;
 	}
+	if (fEngineReady > fScheduler.Now()) {
+		if (fQueued < 8)
+			fQueued++;
+	} else
+		fQueued = 0;
 	u32 base = port & ~1u;
 	if (base == 0xe2e8) {
 		_PixTransWrite(value, size);
@@ -784,8 +790,10 @@ S3Vision864::_EngineWrite16(u32 port, u16 value)
 		case 0x42e8:
 			fEngine.subsysStat &= ~(value & 0x0f);
 			fEngine.subsysCntl = value;
-			if ((value & 0xc000) == 0x8000)
-				fTransfer.active = false;	// engine reset
+			if ((value & 0xc000) == 0x8000) {		// engine reset
+				fTransfer.active = false;
+				fEngineReady = 0;
+			}
 			break;
 		case 0x46e8:
 			break;
@@ -904,6 +912,48 @@ S3Vision864::_MultifunctionRead()
 
 
 // #pragma mark - graphics engine
+
+
+// The drawing itself happens at once; with real timing the status shows the
+// engine busy for as long as the chip would draw. Bits 0-7: the queue's
+// entries in use, 9: busy, 10: queue empty.
+u32
+S3Vision864::_EngineStatus()
+{
+	if (fEngineReady <= fScheduler.Now()) {
+		fQueued = 0;
+		return 0x0400;
+	}
+	return 0x0200 | (fQueued == 0 ? 0x0400 : (1u << fQueued) - 1);
+}
+
+
+// The engine works for another 'ns' nanoseconds.
+void
+S3Vision864::_EngineWorks(u64 ns)
+{
+	if (!fRealTiming)
+		return;
+	fEngineReady = std::max(fEngineReady, fScheduler.Now())
+		+ ns * (fTicksPerSecond / 1000000) / 1000;
+}
+
+
+// Time for a rectangle: page mode cycles of the 64 bit wide memory (40 ns
+// with the display's share taken out), one for each access the operation
+// needs, and a new page for each line.
+u64
+S3Vision864::_RectTime(int command, int width, int height) const
+{
+	int mix = fEngine.frgdMix & 0x0f;
+	int accesses = 1;
+	if (command == 6)
+		accesses++;					// the source
+	if (mix != 0x1 && mix != 0x2 && mix != 0x4 && mix != 0x7)
+		accesses++;					// the destination
+	u64 cycles = ((u64)width * _BytesPerPixel() + 7) / 8 * accesses;
+	return kSetupTime + height * (cycles * 40 + 100 * accesses);
+}
 
 
 int
@@ -1092,6 +1142,7 @@ S3Vision864::_RectOrBlt(u16 cmd)
 	int dstY = command == 2 ? srcY : Coordinate(fEngine.destY);
 	bool draw = (cmd & 0x10) != 0;
 	int mixSelect = (fEngine.pixCntl >> 6) & 3;
+	_EngineWorks(_RectTime(command, width, height));
 	if (draw) {
 		for (int j = 0; j < height; j++) {
 			int dy = dstY + j * stepY;
@@ -1130,6 +1181,7 @@ S3Vision864::_Line(u16 cmd)
 	int count = (fEngine.majAxis & 0x0fff) + 1;
 	bool draw = (cmd & 0x10) != 0;
 	bool lastOff = (cmd & 0x04) != 0;
+	_EngineWorks(kSetupTime + (u64)count * kLinePixelTime);
 	if ((cmd & 0x08) != 0) {
 		static const int kDx[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
 		static const int kDy[8] = { 0, -1, -1, -1, 0, 1, 1, 1 };
@@ -1184,6 +1236,7 @@ S3Vision864::_ShortStroke(u8 vector)
 	int length = vector & 0x0f;
 	bool draw = (vector & 0x10) != 0 && (fEngine.cmd & 0x10) != 0;
 	int direction = vector >> 5;
+	_EngineWorks((u64)length * kLinePixelTime);
 	int x = Coordinate(fEngine.curX);
 	int y = Coordinate(fEngine.curY);
 	for (int n = 0; n < length; n++) {

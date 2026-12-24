@@ -11,6 +11,7 @@
 
 #include "../bus/IoSpace.h"
 #include "../board/Scheduler.h"
+#include "../storage/DiskTiming.h"
 #include "../storage/DiskImage.h"
 
 #include <functional>
@@ -83,6 +84,10 @@ public:
 
 			DiskImage*			Image() const { return fImage.get(); }
 
+			// Seeks, rotation and transfers take time.
+			void				EnableTiming(u64 ticksPerSecond)
+									{ fTiming.Enable(ticksPerSecond); }
+
 	virtual	void				Reset();
 	virtual	void				SetSignature(IdeTaskFile& taskFile);
 	virtual	void				Command(IdeTaskFile& taskFile, u8 command);
@@ -94,6 +99,8 @@ private:
 			bool				_Address(IdeTaskFile& taskFile, u64& lba);
 			void				_SetAddress(IdeTaskFile& taskFile, u64 lba);
 			void				_ReadNext(IdeTaskFile& taskFile);
+			u64					_TransferTicks(u64 lba, u32 count,
+									bool write, bool goesOn);
 			void				_Identify(IdeTaskFile& taskFile);
 			void				_Abort(IdeTaskFile& taskFile);
 
@@ -108,7 +115,10 @@ private:
 			u8					fCommand;
 			u64					fLba;
 			u32					fRemaining;		// sectors left
+			u32					fWritten = 0;	// by this command
+			bool				fFirstBlock = true;
 			bool				fLba48;
+			DiskTiming			fTiming;
 			bool				fWriteFailing;	// logged once until it works
 };
 
@@ -143,6 +153,7 @@ public:
 			// Busy for 'delay' ticks, then call 'then'.
 			void				Defer(u64 delay, std::function<void()> then);
 			void				SetActivity(bool active);
+			u64					Now() const { return fScheduler.Now(); }
 			u64					Ticks(u64 microseconds) const
 									{ return microseconds * fTicksPerSecond
 										/ 1000000; }

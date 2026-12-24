@@ -892,6 +892,7 @@ Op_dcbz(PpcCpu& c, u32 i)
 		c.RaiseAlignment(EaX(c, i), i);
 		return;
 	}
+	c.TimeDcbz(pa);
 	for (int offset = 0; offset < 32; offset += 8) {
 		if (!c.Write64(address + offset, 0))
 			return;
@@ -904,7 +905,8 @@ Op_dcbf(PpcCpu& c, u32 i)
 {
 	u32 pa;
 	u32 wimg;
-	c.TranslateData(EaX(c, i), false, pa, wimg);
+	if (c.TranslateData(EaX(c, i), false, pa, wimg))
+		c.TimeFlushLine(pa, ((i >> 1) & 0x3ff) == 54);
 }
 
 
@@ -917,7 +919,8 @@ Op_dcbi(PpcCpu& c, u32 i)
 	}
 	u32 pa;
 	u32 wimg;
-	c.TranslateData(EaX(c, i), true, pa, wimg);
+	if (c.TranslateData(EaX(c, i), true, pa, wimg))
+		c.TimeFlushLine(pa, false);
 }
 
 

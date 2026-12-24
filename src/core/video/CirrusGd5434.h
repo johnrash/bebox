@@ -34,6 +34,9 @@ public:
 								~CirrusGd5434();
 
 			void				Reset();
+			// The BitBLT engine takes its time.
+			void				SetRealTiming(bool real)
+									{ fRealTiming = real; }
 
 	virtual	bool				HardwareCursor(int& x, int& y) const;
 
@@ -108,6 +111,8 @@ private:
 			u32					fCursorY;
 
 			// system memory source BLT in progress
+			bool				fRealTiming = false;
+			u64					fBltReady = 0;	// busy until (ticks)
 			bool				fBltActive;
 			Blt					fBlt;
 			std::vector<u8>		fBltLine;		// source line being received

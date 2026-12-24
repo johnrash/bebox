@@ -313,6 +313,9 @@ PrefsWindow::_MachinePage()
 	static const int32 kSpeedValues[] = { 50, 100, 200, 0 };
 	BMenuField* speed = _PopUp("Speed:", kSpeeds, kSpeedValues, 4,
 		fSettings.speedLimit, &fSpeed);
+	fRealTiming = new BCheckBox("Memory, graphics and disks as slow as a "
+		"real BeBox's");
+	fRealTiming->SetValue(machine.realTiming);
 
 	BView* page = new BView("machine", 0);
 	BLayoutBuilder::Grid<>(page)
@@ -326,11 +329,13 @@ PrefsWindow::_MachinePage()
 		.Add(new BStringView("speed", "The processors' speed: BeOS's clock "
 			"and timers keep real time also when they run faster."), 0, 6,
 			2)
+		.Add(fRealTiming, 0, 7, 2)
 		.Add(new BStringView("hobbit", "The Hobbit prototype takes the "
-			"memory sizes its kernel knows (4 to 32 MB)."), 0, 7, 2)
+			"memory sizes its kernel knows (4 to 32 MB)."), 0, 8, 2)
 		.Add(new BStringView("hobbit2", "Motherboard and I/O card are "
-			"BeBox options."), 0, 8, 2)
-		.AddGlue(0, 9, 2);
+			"BeBox options, and so are real memory, graphics and disk "
+			"speeds."), 0, 9, 2)
+		.AddGlue(0, 10, 2);
 	return page;
 }
 
@@ -943,6 +948,7 @@ PrefsWindow::_Apply()
 	machine.quantumUs = _Selected(fQuantum);
 	machine.cpiPercent = _Selected(fCpi);
 	machine.threadPerCpu = fThreads->Value() != 0;
+	machine.realTiming = fRealTiming->Value() != 0;
 	for (int i = 0; i < 2; i++) {
 		machine.ideImage[i] = fIde[i]->Text();
 		machine.ideReadOnly[i] = fIdeReadOnly[i]->Value() != 0;
@@ -974,6 +980,7 @@ PrefsWindow::_Apply()
 		|| machine.quantumUs != old.quantumUs
 		|| machine.cpiPercent != old.cpiPercent
 		|| machine.threadPerCpu != old.threadPerCpu
+		|| machine.realTiming != old.realTiming
 		|| machine.hobbitKernelPath != old.hobbitKernelPath
 		|| romDirectory != fSettings.romDirectory || resetFlash;
 	for (int i = 0; i < 2; i++) {

@@ -35,6 +35,9 @@ public:
 								~S3Vision864();
 
 			void				Reset();
+			// The drawing engine takes its time.
+			void				SetRealTiming(bool real)
+									{ fRealTiming = real; }
 
 	virtual	bool				HardwareCursor(int& x, int& y) const;
 
@@ -144,6 +147,10 @@ private:
 			u32					_MixSource(u16 mix, int x, int y,
 									u32 cpuPixel) const;
 			void				_Command(u16 cmd);
+			u32					_EngineStatus();
+			void				_EngineWorks(u64 ns);
+			u64					_RectTime(int command, int width,
+									int height) const;
 			void				_RectOrBlt(u16 cmd);
 			void				_Line(u16 cmd);
 			void				_ShortStroke(u8 vector);
@@ -171,6 +178,13 @@ private:
 			Transfer			fTransfer;
 			u32					fTransferBytes;	// collects a bus word
 			int					fTransferCount;
+
+			// real timing, nanoseconds
+	static const u64			kSetupTime = 300;
+	static const u64			kLinePixelTime = 50;
+			bool				fRealTiming = false;
+			u64					fEngineReady = 0;	// busy until (ticks)
+			int					fQueued = 0;		// register writes waiting
 };
 
 }	// namespace bebox

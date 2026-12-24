@@ -36,6 +36,9 @@ PpcCpu::PpcCpu(PhysBus& bus, const Config& config)
 	fSoftGen(0),
 	fFetchTag(kInvalidTag),
 	fFetchHost(nullptr),
+	fFetchPa(0),
+	fFetchLine(kInvalidTag),
+	fPrimaryCosts(nullptr),
 	fBus(bus),
 	fConfig(config),
 	fDebugHook(nullptr),
@@ -103,6 +106,7 @@ PpcCpu::HardReset()
 	fCheckstop = false;
 
 	fBus.ClearReservation(fConfig.index);
+	_ResetTiming();
 	_UpdateModeTables();
 	_FlushSoftTlb();
 	pc = cia = 0xfff00100;
@@ -308,32 +312,56 @@ PpcCpu::_CheckInterrupts()
 }
 
 
+template<bool kTimed>
+void
+PpcCpu::_ExecuteLoop()
+{
+	const u32 ticks = fConfig.ticksPerInstruction;
+	const PpcHandler* table = PpcOps::sPrimary;
+	while (fNow < fStopAt.load(std::memory_order_relaxed)) {
+		u32 instruction;
+		cia = pc;
+		if ((cia & ~0xfffu) == fFetchTag) {
+			instruction = LoadBE32(fFetchHost + (cia & 0xfff));
+		} else if (!_FetchSlow(cia, instruction)) {
+			fNow += ticks;
+			continue;
+		}
+		if (kTimed) {
+			if ((cia & ~31u) != fFetchLine && (cia & ~0xfffu) == fFetchTag) {
+				fFetchLine = cia & ~31u;
+				_TimeFetch(fFetchPa | (cia & 0xfe0));
+			}
+			u32 extra = fPrimaryCosts[instruction >> 26];
+			if (extra != 0) {
+				if (extra == kSpecialCost)
+					extra = _ExtraCycles(instruction);
+				fNow += extra * ticks;
+			}
+		}
+		pc = cia + 4;
+		table[instruction >> 26](*this, instruction);
+		fNow += ticks;
+		fInstructions++;
+	}
+}
+
+
 void
 PpcCpu::_Execute(u64 until, bool singleStep)
 {
 	fRunUntil = until;
 	_UpdateStopAt();
-	const u32 ticks = fConfig.ticksPerInstruction;
-	const PpcHandler* table = PpcOps::sPrimary;
-
 	if (!singleStep) {
-		while (fNow < fStopAt.load(std::memory_order_relaxed)) {
-			u32 instruction;
-			cia = pc;
-			if ((cia & ~0xfffu) == fFetchTag) {
-				instruction = LoadBE32(fFetchHost + (cia & 0xfff));
-			} else if (!_FetchSlow(cia, instruction)) {
-				fNow += ticks;
-				continue;
-			}
-			pc = cia + 4;
-			table[instruction >> 26](*this, instruction);
-			fNow += ticks;
-			fInstructions++;
-		}
+		if (fConfig.ticksPerBusClock != 0)
+			_ExecuteLoop<true>();
+		else
+			_ExecuteLoop<false>();
 		return;
 	}
 
+	const u32 ticks = fConfig.ticksPerInstruction;
+	const PpcHandler* table = PpcOps::sPrimary;
 	// One instruction with all the checks: debugger, trace hook,
 	// instruction address breakpoint, single step and branch trace.
 	cia = pc;
@@ -386,6 +414,8 @@ PpcCpu::_FetchSlow(u32 address, u32& instruction)
 		fStats.fetchPages++;
 		fFetchTag = address & ~0xfffu;
 		fFetchHost = cached.host;
+		fFetchPa = cached.pa;
+		fFetchLine = kInvalidTag;
 		instruction = LoadBE32(cached.host + (address & 0xfff));
 		return true;
 	}
@@ -403,6 +433,8 @@ PpcCpu::_FetchSlow(u32 address, u32& instruction)
 		entry.host = page.read;
 		fFetchTag = address & ~0xfffu;
 		fFetchHost = page.read;
+		fFetchPa = pa & ~0xfffu;
+		fFetchLine = kInvalidTag;
 		instruction = LoadBE32(page.read + (address & 0xfff));
 		return true;
 	}
@@ -1101,6 +1133,8 @@ PpcCpu::_ReadSlow(u32 ea, int size, u64& value)
 				: pa2 + (i - firstLength);
 			value = (value << 8) | fBus.Read8(address, fConfig.index);
 		}
+		_TimeAccess(pa1, size, false);
+		_TimeAccess(pa2, size, false);
 		return true;
 	}
 
@@ -1123,6 +1157,7 @@ PpcCpu::_ReadSlow(u32 ea, int size, u64& value)
 			case 4: value = LoadBE32(host); break;
 			default: value = LoadBE64(host); break;
 		}
+		_TimeAccess(pa, size, false);
 		return true;
 	}
 	fStats.deviceAccesses++;
@@ -1133,6 +1168,7 @@ PpcCpu::_ReadSlow(u32 ea, int size, u64& value)
 		case 4: value = fBus.Read32(pa, fConfig.index); break;
 		default: value = fBus.Read64(pa, fConfig.index); break;
 	}
+	_TimeAccess(pa, size, false);
 	return true;
 }
 
@@ -1155,6 +1191,8 @@ PpcCpu::_WriteSlow(u32 ea, int size, u64 value)
 			fBus.Write8(address, (u8)(value >> (8 * (size - 1 - i))),
 				fConfig.index);
 		}
+		_TimeAccess(pa1, size, true);
+		_TimeAccess(pa2, size, true);
 		return true;
 	}
 
@@ -1178,6 +1216,7 @@ PpcCpu::_WriteSlow(u32 ea, int size, u64 value)
 			default: StoreBE64(host, value); break;
 		}
 		fBus.SnoopStore(pa, size, fConfig.index);
+		_TimeAccess(pa, size, true);
 		return true;
 	}
 	fStats.deviceAccesses++;
@@ -1188,6 +1227,7 @@ PpcCpu::_WriteSlow(u32 ea, int size, u64 value)
 		case 4: fBus.Write32(pa, (u32)value, fConfig.index); break;
 		default: fBus.Write64(pa, value, fConfig.index); break;
 	}
+	_TimeAccess(pa, size, true);
 	return true;
 }
 

@@ -319,6 +319,8 @@ Usage()
 		"  --cpus N            processors (1 or 2)\n"
 		"  --threads           each processor on a host thread of its own\n"
 		"                      (faster; runs are not reproducible)\n"
+		"  --real-timing       slow instructions, memory, graphics and hard\n"
+		"                      disks take the time they take in a real BeBox\n"
 		"  --flash FILE        persistent flash image\n"
 		"  --main-rom FILE     main boot ROM (bootmain.rom or a ROM update\n"
 		"                      image such as bebox_bootmain.image)\n"
@@ -619,6 +621,8 @@ main(int argc, char** argv)
 			config.nvramPath = next();
 		else if (arg == "--threads")
 			config.threadPerCpu = true;
+		else if (arg == "--real-timing")
+			config.realTiming = true;
 		else if (arg == "--rtc-date") {
 			int year, month, day, hour = 0, minute = 0;
 			const char* value = next();

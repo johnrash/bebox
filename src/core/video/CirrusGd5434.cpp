@@ -192,6 +192,7 @@ CirrusGd5434::Reset()
 		_FinishBlt();
 	ResetVga();
 	fHiddenDac = 0;
+	fBltReady = 0;
 	fCursorX = fCursorY = 0;
 	fSeq[6] = 0x0f;		// extensions locked
 	// DRAM control: 64-bit data bus; memory size for the driver's probe.
@@ -327,9 +328,10 @@ u8
 CirrusGd5434::GraphicsRead(u8 index)
 {
 	if (index == 0x31) {
-		// busy (bit 0) and progress (bit 3) only while a system memory
-		// source BLT waits for data
-		return (fGc[0x31] & ~0x0b) | (fBltActive ? 0x09 : 0x00);
+		// busy (bit 0) and progress (bit 3) while a system memory source
+		// BLT waits for data or, with real timing, the chip would draw
+		bool busy = fBltActive || fBltReady > fScheduler.Now();
+		return (fGc[0x31] & ~0x0b) | (busy ? 0x09 : 0x00);
 	}
 	if (index > 0x3f)
 		return 0xff;
@@ -406,6 +408,18 @@ CirrusGd5434::_StartBlt()
 		fBltActive = true;
 		_RouteApertureToBlt(true);
 		return;
+	}
+	if (fRealTiming) {
+		// 40 ns for 8 bytes in each access (source, unless a pattern,
+		// destination read for most operations, destination write), a new
+		// page for each access of a line
+		int accesses = (blt.mode & 0x40) != 0 ? 1 : 2;
+		if (blt.rop != 0x00 && blt.rop != 0x0d && blt.rop != 0x0e
+			&& blt.rop != 0xd0)
+			accesses++;
+		u64 line = (u64)accesses * ((blt.width + 7) / 8 * 40 + 100);
+		fBltReady = std::max(fBltReady, fScheduler.Now())
+			+ (300 + blt.height * line) * (fTicksPerSecond / 1000000) / 1000;
 	}
 	if ((blt.mode & 0x40) != 0)
 		_BltPattern(blt);

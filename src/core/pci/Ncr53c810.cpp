@@ -408,6 +408,7 @@ Ncr53c810::_BusReset()
 			fWait = kNotWaiting;
 	}
 	fTarget = -1;
+	fTargetReady = 0;
 	fPhase = kPhaseBusFree;
 	fAttention = false;
 	fAckHeld = false;
@@ -444,6 +445,18 @@ Ncr53c810::_Disconnect()
 	fPhase = kPhaseBusFree;
 	fAckHeld = false;
 	fAttention = false;
+	fTargetReady = 0;
+}
+
+
+// The target takes its time (a disk's seek and rotation): it holds the bus
+// without a request, and SCRIPTS wait at the next instruction that needs it.
+void
+Ncr53c810::_TargetWorks()
+{
+	if (fCommand.busyTicks != 0)
+		fTargetReady = fScheduler.Now() + fCommand.busyTicks;
+	fCommand.busyTicks = 0;
 }
 
 
@@ -467,6 +480,7 @@ Ncr53c810::_TargetNextPhase()
 			break;
 		case kPhaseDataOut:
 			fDevices[fTarget]->DataOut(fCommand, fDataOut);
+			_TargetWorks();
 			fPhase = kPhaseStatus;
 			break;
 		case kPhaseStatus:
@@ -544,6 +558,7 @@ Ncr53c810::_TargetReceive(u8 byte)
 			if ((u32)fCommand.cdbLength >= fCdbExpected) {
 				fCommandReceived = true;
 				fDevices[fTarget]->Execute(fCommand);
+				_TargetWorks();
 				if (Log::Enabled(kLogScsi, kLogDebug)) {
 					char cdb[16 * 3 + 1] = "";
 					for (int i = 0; i < fCommand.cdbLength && i < 16; i++)
@@ -698,8 +713,12 @@ Ncr53c810::_Run()
 			break;
 		}
 	}
-	if (fRunning && fWait == kNotWaiting)
+	if (fRunning && fWait == kNotWaiting) {
+		u64 now = fScheduler.Now();
+		if (fTargetReady > now)
+			ticks = std::max(ticks, fTargetReady - now);
 		fTimer->ArmIn(std::max<u64>(ticks, fTicksPerSecond / 1000000));
+	}
 }
 
 
@@ -726,6 +745,11 @@ Ncr53c810::_Step()
 		_SetReg32(DSP, dsp - 8);
 		fWait = kWaitSelection;
 		return false;
+	}
+
+	if (fTargetReady > fScheduler.Now() && _NeedsConnection(first)) {
+		_SetReg32(DSP, dsp - 8);
+		return false;		// _Run() goes on when the target is ready
 	}
 
 	switch (first >> 30) {
