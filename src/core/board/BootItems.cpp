@@ -18,7 +18,7 @@ namespace {
 u8*
 RamPointer(PhysBus& bus, u32 address, u32 length)
 {
-	const BusPage& page = bus.Page(address);
+	BusPage page = bus.Page(address);
 	if (page.read == nullptr || page.write == nullptr
 		|| (address & PhysBus::kPageMask) + length > PhysBus::kPageSize)
 		return nullptr;

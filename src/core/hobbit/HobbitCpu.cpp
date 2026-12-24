@@ -1458,7 +1458,7 @@ HobbitCpu::_LookupMiss(TlbEntry& entry, u32 va, u32 tag, Access access)
 			throw Fault{faultId, va & ~3u};
 	}
 	pa &= ~PhysBus::kPageMask;
-	const BusPage& page = fBus.Page(pa);
+	BusPage page = fBus.Page(pa);
 	if (page.read == nullptr && page.device == nullptr) {
 		BB_LOG(kLogBus, kLogInfo, "hobbit%d: bus error at %08x (pa %08x), "
 			"pc %08x", fConfig.index, va, pa | (va & PhysBus::kPageMask),
@@ -1515,7 +1515,7 @@ HobbitCpu::_Translate(u32 va, Access access, bool user, u32& pa,
 u32
 HobbitCpu::_PhysRead32(u32 pa)
 {
-	const BusPage& page = fBus.Page(pa);
+	BusPage page = fBus.Page(pa);
 	if (page.read != nullptr)
 		return LoadBE32(page.read + (pa & PhysBus::kPageMask));
 	if (page.device == nullptr)
@@ -1527,7 +1527,7 @@ HobbitCpu::_PhysRead32(u32 pa)
 void
 HobbitCpu::_PhysWrite32(u32 pa, u32 value)
 {
-	const BusPage& page = fBus.Page(pa);
+	BusPage page = fBus.Page(pa);
 	if (page.write != nullptr) {
 		StoreBE32(page.write + (pa & PhysBus::kPageMask), value);
 		return;
@@ -1691,7 +1691,7 @@ HobbitCpu::DebugDescribe(u32 va)
 {
 	char text[160];
 	u32 steAddress = (fStb & 0xfffff000) | ((va >> 22) << 2);
-	const BusPage& stePage = fBus.Page(steAddress);
+	BusPage stePage = fBus.Page(steAddress);
 	if (stePage.read == nullptr) {
 		snprintf(text, sizeof(text), "stb %08x: segment table not in memory",
 			fStb);
@@ -1703,7 +1703,7 @@ HobbitCpu::DebugDescribe(u32 va)
 		return text;
 	}
 	u32 pteAddress = (ste & 0xfffff000) | (((va >> 12) & 0x3ff) << 2);
-	const BusPage& ptePage = fBus.Page(pteAddress);
+	BusPage ptePage = fBus.Page(pteAddress);
 	u32 pte = ptePage.read != nullptr
 		? LoadBE32(ptePage.read + (pteAddress & PhysBus::kPageMask)) : 0;
 	snprintf(text, sizeof(text), "stb %08x ste %08x pte %08x (at %08x)",
@@ -1720,7 +1720,7 @@ HobbitCpu::DebugRead32(u32 va)
 	u32 pa;
 	if (!DebugTranslate(va, pa))
 		return 0;
-	const BusPage& page = fBus.Page(pa);
+	BusPage page = fBus.Page(pa);
 	if (page.read == nullptr || (pa & 3) != 0)
 		return 0;
 	return LoadBE32(page.read + (pa & PhysBus::kPageMask));

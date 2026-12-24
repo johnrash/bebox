@@ -13,7 +13,10 @@
  * In threaded mode (a host thread per processor) one recursive spin lock
  * serializes everything but plain memory accesses: device accesses, DMA,
  * page table changes (BusLock). The CPUs read page entries without it
- * (PageSnapshot: a sequence count tells them to read again).
+ * (PageSnapshot: a sequence count tells them to read again). Devices remap
+ * pages while the guest runs (the Cirrus aperture for every blit), so the
+ * tables' fields are atomics, read and written relaxed (plain moves on
+ * x86 and ARM), and new L2 tables are published with release/acquire.
  */
 #ifndef BEBOX_PHYS_BUS_H
 #define BEBOX_PHYS_BUS_H
@@ -66,10 +69,13 @@ public:
 									MmioDevice* device);
 			void				Unmap(u32 base, u32 size);
 
-			const BusPage&		Page(u32 address) const
-									{ return fL1[address >> 20]
+			// The page's entry, unsynchronized: for the bus lock's holder
+			// and single threaded mode (else PageSnapshot).
+			BusPage				Page(u32 address) const
+									{ return fL1[address >> 20].load(
+											std::memory_order_acquire)
 										->pages[(address >> kPageShift)
-											& 0xff]; }
+											& 0xff].Load(); }
 
 			// Slow path accesses (any page type). 8 byte accesses to
 			// devices are split into two 4 byte accesses.
@@ -147,8 +153,22 @@ public:
 									{ return fUnclaimedCount; }
 
 private:
+	struct StoredPage {
+		std::atomic<u8*> read{ nullptr };
+		std::atomic<u8*> write{ nullptr };
+		std::atomic<MmioDevice*> device{ nullptr };
+
+		BusPage Load() const
+			{ return { read.load(std::memory_order_relaxed),
+				write.load(std::memory_order_relaxed),
+				device.load(std::memory_order_relaxed) }; }
+		void Store(const BusPage& page)
+			{ read.store(page.read, std::memory_order_relaxed);
+			  write.store(page.write, std::memory_order_relaxed);
+			  device.store(page.device, std::memory_order_relaxed); }
+	};
 	struct L2Table {
-		BusPage pages[256];
+		StoredPage pages[256];
 	};
 
 			L2Table*			_WritableL2(u32 address);
@@ -165,7 +185,7 @@ private:
 			void				_Unclaimed(const char* what, u32 address,
 									int size, u32 value, int initiator);
 
-			L2Table*			fL1[4096];
+			std::atomic<L2Table*> fL1[4096];
 			L2Table				fEmpty;
 			std::vector<BusMapListener*> fListeners;
 

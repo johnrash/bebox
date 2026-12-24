@@ -46,6 +46,7 @@
 #include <cstring>
 #include <ctime>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include <unistd.h>
@@ -1879,6 +1880,75 @@ TestThreadGovernor()
 }	// namespace
 
 
+// A device remaps pages while the other processor's thread reads the
+// page tables (the Cirrus aperture moves for every blit): every entry read
+// is one of the mappings, never a mix, also from L2 tables made meanwhile.
+// Under TSAN=1 this is also a data race check.
+class RemapDevice : public MmioDevice {
+public:
+	virtual u32 MmioRead(u32 addr, int size, int initiator) { return 0; }
+	virtual void MmioWrite(u32 addr, u32 value, int size, int initiator) {}
+	virtual const char* MmioName() const { return "remap"; }
+};
+
+
+void
+TestConcurrentRemap()
+{
+	PhysBus bus;
+	bus.SetThreaded(true);
+	RemapDevice device;
+	std::vector<u8> memory(16 * PhysBus::kPageSize);
+	std::vector<u8> fresh(PhysBus::kPageSize);
+	const u32 kAperture = 0x40000000;
+	const u32 kSize = (u32)memory.size();
+	const int kFreshTables = 256;	// one new L2 table (1 MB) each
+	const u32 kFreshBase = 0x80000000;
+	bus.MapDevice(kAperture, kSize, &device);
+	std::atomic<bool> done(false);
+	std::atomic<int> published(0);
+	std::thread writer([&]() {
+		for (int i = 0; i < 4000; i++) {
+			if ((i & 1) == 0)
+				bus.MapMemory(kAperture, kSize, memory.data(), true);
+			else
+				bus.MapDevice(kAperture, kSize, &device);
+			if (i % 8 == 0 && i / 8 < kFreshTables) {
+				bus.MapMemory(kFreshBase + ((u32)(i / 8) << 20),
+					PhysBus::kPageSize, fresh.data(), false);
+				published.store(i / 8 + 1, std::memory_order_relaxed);
+			}
+		}
+		done = true;
+	});
+	bool consistent = true;
+	u64 reads = 0;
+	while (!done || reads < 1000) {
+		for (u32 page = 0; page < kSize / PhysBus::kPageSize; page++) {
+			u32 address = kAperture + page * PhysBus::kPageSize;
+			BusPage entry = bus.PageSnapshot(address);
+			u8* host = memory.data() + page * PhysBus::kPageSize;
+			bool asMemory = entry.read == host && entry.write == host
+				&& entry.device == nullptr;
+			bool asDevice = entry.read == nullptr && entry.write == nullptr
+				&& entry.device == &device;
+			consistent &= asMemory || asDevice;
+			reads++;
+		}
+		int tables = published.load(std::memory_order_relaxed);
+		for (int table = 0; table < tables; table++) {
+			BusPage entry = bus.PageSnapshot(kFreshBase + ((u32)table << 20));
+			bool unmapped = entry.read == nullptr && entry.write == nullptr
+				&& entry.device == nullptr;
+			bool mapped = entry.read == fresh.data() && entry.write == nullptr;
+			consistent &= unmapped || mapped;
+		}
+	}
+	writer.join();
+	Check(consistent, "concurrent remap: entries read whole");
+}
+
+
 int
 main()
 {
@@ -1908,6 +1978,7 @@ main()
 	TestScsiDiskGeometry();
 	TestScsiSynchronizeCache();
 	TestAtaFlush();
+	TestConcurrentRemap();
 	TestPicPoll();
 	TestPicPollCascade();
 	TestPciNoOptionRom();
