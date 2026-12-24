@@ -308,8 +308,9 @@ private:
 	static const int kCacheWays = 4;
 	struct CacheTags {
 		// physical line address, bit 0: valid, bit 1: modified; the most
-		// recently used first
-		u32 way[kCacheSets][kCacheWays];
+		// recently used first. Atomic because the other processor takes
+		// lines out.
+		std::atomic<u32> way[kCacheSets][kCacheWays];
 	};
 			void				_ResetTiming();
 	static const u8 kSpecialCost = 0xff;	// ask _ExtraCycles()
@@ -318,13 +319,15 @@ private:
 			void				_TimeData(u32 pa, int size, bool store);
 			bool				_CacheAccess(CacheTags& cache, u32 line,
 									bool store);
+			bool				_DropLine(u32 line);
 			void				_TimeAccess(u32 pa, int size, bool store)
 	{
 		if (fConfig.ticksPerBusClock == 0)
 			return;
 		u32 wanted = (pa & ~31u) | (store ? 3 : 1);
-		if ((fDataTags.way[(pa >> 5) & (kCacheSets - 1)][0] | (store ? 0 : 2))
-				!= (wanted | 2))
+		u32 newest = fDataTags.way[(pa >> 5) & (kCacheSets - 1)][0].load(
+			std::memory_order_relaxed);
+		if ((newest | (store ? 0 : 2)) != (wanted | 2))
 			_TimeData(pa, size, store);
 	}
 
@@ -387,6 +390,9 @@ public:
 			// idle loop of BeOS R3 and later): nothing changes until an
 			// exception, so the CPU dozes until then instead of spinning.
 			void				IdleUntilInterrupt();
+			// Real timing: the processor whose data cache snoops this one's
+			// (set before both run).
+			void				SetCachePeer(PpcCpu* peer) { fCachePeer = peer; }
 			// Cache instructions, with real timing.
 			void				TimeDcbz(u32 pa);
 			void				TimeFlushLine(u32 pa, bool keep);
@@ -478,6 +484,7 @@ private:
 			u32					fFetchPa;		// the page's physical address
 			u32					fFetchLine;		// last line fetched from (EA)
 			const u8*			fPrimaryCosts;	// by primary opcode
+			PpcCpu*				fCachePeer = nullptr;
 			CacheTags			fDataTags;
 			CacheTags			fFetchTags;
 

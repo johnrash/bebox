@@ -181,6 +181,7 @@ private:
 
 			// real timing, nanoseconds
 	static const u64			kSetupTime = 300;
+	static const u64			kAccessTime = 60;
 	static const u64			kLinePixelTime = 50;
 			bool				fRealTiming = false;
 			u64					fEngineReady = 0;	// busy until (ticks)

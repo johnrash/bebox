@@ -378,6 +378,10 @@ BeBoxMachine::Init(std::string& error)
 				4 * fQuantum / cpuConfig.ticksPerTimebase);
 		fCpus.emplace_back(new PpcCpu(*fBus, cpuConfig));
 	}
+	if (fConfig.realTiming && fCpus.size() == 2) {
+		fCpus[0]->SetCachePeer(fCpus[1].get());
+		fCpus[1]->SetCachePeer(fCpus[0].get());
+	}
 	fBoard->AttachCpus(fCpus[0].get(), fCpus.size() > 1 ? fCpus[1].get()
 		: nullptr);
 	PowerOn();

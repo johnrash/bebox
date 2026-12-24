@@ -7,7 +7,8 @@
  * real timing, plus what a slow one takes longer on average. The caches
  * have the size, ways and lines of the processor's and replace the least
  * recently used line, but keep tags only: the data always come from memory.
- * One processor's stores do not take lines from the other one's cache.
+ * The 603 knows no shared lines (its caches are "MEI"): a line that one
+ * processor loads leaves the other one's data cache.
  */
 #include "PpcCpu.h"
 
@@ -15,13 +16,14 @@ namespace bebox {
 
 namespace {
 
-// Bus clocks. The memory delivers a line's first doubleword after about
-// five clocks, the processor goes on with it while the others come.
-const u32 kLineFill = 8;
-const u32 kLineWriteBack = 5;
+// Bus clocks (33 MHz). The memory delivers a line's four doublewords after
+// about 5, 2, 2 and 2 clocks. The processor goes on with the first, but
+// mostly needs the rest of the line or the bus soon after.
+const u32 kLineFill = 11;
+const u32 kLineWriteBack = 8;
 const u32 kBoardAccess = 6;			// the BeBox's own registers
-const u32 kPciWrite = 5;			// posted by the bridge
-const u32 kPciRead = 14;
+const u32 kPciWrite = 8;			// one transaction each, no bursts
+const u32 kPciRead = 20;
 const u32 kPciSecondWord = 1;		// of a doubleword
 const u32 kIsaAccess = 20;			// 0.6 us
 
@@ -85,8 +87,12 @@ const CostTables kCosts603e(true);
 void
 PpcCpu::_ResetTiming()
 {
-	memset(&fDataTags, 0, sizeof(fDataTags));
-	memset(&fFetchTags, 0, sizeof(fFetchTags));
+	for (int set = 0; set < kCacheSets; set++) {
+		for (int way = 0; way < kCacheWays; way++) {
+			fDataTags.way[set][way].store(0, std::memory_order_relaxed);
+			fFetchTags.way[set][way].store(0, std::memory_order_relaxed);
+		}
+	}
 	fFetchLine = kInvalidTag;
 	fPrimaryCosts = (fConfig.model == kPpc603e ? kCosts603e : kCosts603)
 		.primary;
@@ -122,27 +128,62 @@ PpcCpu::_ExtraCycles(u32 i) const
 
 // Looks a line up and makes it the most recently used. On a miss it takes
 // the place of the oldest; that one goes back to memory first if
-// it was modified.
+// it was modified. So does the line itself if the other processor has it
+// modified.
+// In threaded mode the other processor may take a line out meanwhile. The
+// tags may then miss a line or keep one too long, which only changes the
+// time a later access takes.
 bool
 PpcCpu::_CacheAccess(CacheTags& cache, u32 line, bool store)
 {
-	u32* ways = cache.way[(line >> 5) & (kCacheSets - 1)];
+	std::atomic<u32>* ways = cache.way[(line >> 5) & (kCacheSets - 1)];
 	int count = fConfig.model == kPpc603e ? kCacheWays : 2;
 	u32 wanted = line | 1;
+	u32 entry = wanted;
 	int hit = 0;
-	while (hit < count && (ways[hit] & ~2u) != wanted)
-		hit++;
+	for (; hit < count; hit++) {
+		u32 tag = ways[hit].load(std::memory_order_relaxed);
+		if ((tag & ~2u) == wanted) {
+			entry = tag;
+			break;
+		}
+	}
 	bool found = hit < count;
-	u32 entry = found ? ways[hit] : wanted;
 	if (!found) {
 		hit = count - 1;
-		if ((ways[hit] & 2) != 0)
+		if ((ways[hit].load(std::memory_order_relaxed) & 2) != 0)
 			fNow += kLineWriteBack * fConfig.ticksPerBusClock;
+		if (&cache == &fDataTags && fCachePeer != nullptr
+			&& fCachePeer->_DropLine(line)) {
+			fNow += kLineWriteBack * fConfig.ticksPerBusClock;
+		}
 	}
-	for (; hit > 0; hit--)
-		ways[hit] = ways[hit - 1];
-	ways[0] = entry | (store ? 2 : 0);
+	for (; hit > 0; hit--) {
+		ways[hit].store(ways[hit - 1].load(std::memory_order_relaxed),
+			std::memory_order_relaxed);
+	}
+	ways[0].store(entry | (store ? 2 : 0), std::memory_order_relaxed);
 	return found;
+}
+
+
+// Takes a line out of the data cache. Returns whether it was modified.
+bool
+PpcCpu::_DropLine(u32 line)
+{
+	std::atomic<u32>* ways = fDataTags.way[(line >> 5) & (kCacheSets - 1)];
+	for (int i = 0; i < kCacheWays; i++) {
+		u32 tag = ways[i].load(std::memory_order_relaxed);
+		if ((tag & ~2u) != (line | 1))
+			continue;
+		for (; i < kCacheWays - 1; i++) {
+			ways[i].store(ways[i + 1].load(std::memory_order_relaxed),
+				std::memory_order_relaxed);
+		}
+		ways[kCacheWays - 1].store(0, std::memory_order_relaxed);
+		return (tag & 2) != 0;
+	}
+	return false;
 }
 
 
@@ -203,18 +244,18 @@ PpcCpu::TimeFlushLine(u32 pa, bool keep)
 {
 	if (fConfig.ticksPerBusClock == 0)
 		return;
-	u32* ways = fDataTags.way[(pa >> 5) & (kCacheSets - 1)];
-	for (int i = 0; i < kCacheWays; i++) {
-		if ((ways[i] & ~2u) != ((pa & ~31u) | 1))
-			continue;
-		if ((ways[i] & 2) != 0)
+	if (!keep) {
+		if (_DropLine(pa & ~31u))
 			fNow += kLineWriteBack * fConfig.ticksPerBusClock;
-		ways[i] &= ~2u;
-		if (keep)
-			return;
-		for (; i < kCacheWays - 1; i++)
-			ways[i] = ways[i + 1];
-		ways[kCacheWays - 1] = 0;
+		return;
+	}
+	std::atomic<u32>* ways = fDataTags.way[(pa >> 5) & (kCacheSets - 1)];
+	for (int i = 0; i < kCacheWays; i++) {
+		if (ways[i].load(std::memory_order_relaxed) != ((pa & ~31u) | 3))
+			continue;
+		fNow += kLineWriteBack * fConfig.ticksPerBusClock;
+		ways[i].store((pa & ~31u) | 1, std::memory_order_relaxed);
+		return;
 	}
 }
 

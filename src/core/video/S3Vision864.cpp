@@ -939,9 +939,9 @@ S3Vision864::_EngineWorks(u64 ns)
 }
 
 
-// Time for a rectangle: page mode cycles of the 64 bit wide memory (40 ns
-// with the display's share taken out), one for each access the operation
-// needs, and a new page for each line.
+// Time for a rectangle: page mode cycles of the 64 bit wide memory (40 ns,
+// and at 1024x768 the display takes about every third), one for each access
+// the operation needs, and a new page for each line.
 u64
 S3Vision864::_RectTime(int command, int width, int height) const
 {
@@ -952,7 +952,7 @@ S3Vision864::_RectTime(int command, int width, int height) const
 	if (mix != 0x1 && mix != 0x2 && mix != 0x4 && mix != 0x7)
 		accesses++;					// the destination
 	u64 cycles = ((u64)width * _BytesPerPixel() + 7) / 8 * accesses;
-	return kSetupTime + height * (cycles * 40 + 100 * accesses);
+	return kSetupTime + height * (cycles * kAccessTime + 100 * accesses);
 }
 
 
