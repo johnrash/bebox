@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <set>
 
 namespace bebox {
 
@@ -432,7 +433,11 @@ BfsReader::_TreeEntries(const Inode& directory, RawEntries& entries)
 		node = count > 0 && valuesAt + 8 <= nodeSize ? _U64(p + valuesAt)
 			: _U64(p + 16);
 	}
-	for (int leaves = 0; leaves < 1000000; leaves++) {
+	// each leaf once: a damaged right link may lead back (a loop), and
+	// there are no more nodes than the tree's stream holds
+	std::set<u64> leaves;
+	u64 nodes = directory.size / nodeSize + 1;
+	while (leaves.insert(node).second && leaves.size() <= nodes) {
 		const u8* p = data.data();
 		u16 count = _U16(p + 24);
 		u16 keyLength = _U16(p + 26);
@@ -454,6 +459,7 @@ BfsReader::_TreeEntries(const Inode& directory, RawEntries& entries)
 			return true;
 		if (!_ReadStream(directory, right, data.data(), nodeSize))
 			return false;
+		node = right;
 	}
 	return false;
 }

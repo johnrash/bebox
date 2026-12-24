@@ -621,6 +621,54 @@ TestSharedFolderBadSnapshot(const std::string& work)
 }
 
 
+// A directory leaf whose right link leads back to itself (a damaged
+// volume) is a bad directory, not an endless list.
+void
+TestTreeLoop(const std::string& work)
+{
+	std::string path = work + "/loop.img";
+	unlink(path.c_str());
+	const u64 kVolume = 64ull << 20;
+	std::string error;
+	if (!RawImage::Create(path, kVolume, error)) {
+		Check(false, "tree loop: image created");
+		return;
+	}
+	std::unique_ptr<DiskImage> image = DiskImage::Open(path, false, error);
+	BfsWriter::Node root = Directory("root");
+	root.children.push_back(File("a", 1));
+	root.children.push_back(File("b", 2));
+	Check(BfsWriter::Write([&image](u64 offset, const void* buffer,
+			size_t length) {
+			return image->Write(offset, buffer, length);
+		}, kVolume, "Loop", root, error), "tree loop: volume written");
+	std::vector<u64> reads;
+	BfsReader reader([&image, &reads](u64 offset, void* buffer,
+			size_t length) {
+		reads.push_back(offset);
+		return image->Read(offset, buffer, length);
+	});
+	BfsReader::RawEntries entries;
+	bool mounted = reader.Mount(0);
+	reads.clear();
+	// the inode, the tree header, the root node (a leaf: two entries)
+	Check(mounted && reader.ListBlock(reader.RootBlock(), entries)
+		&& entries.size() == 2 && reads.size() == 3,
+		"tree loop: the directory lists");
+	if (reads.size() != 3)
+		return;
+	u8 rootNode[8];
+	image->Read(reads[1] + 16, rootNode, 8);	// its stream offset
+	u64 within = LoadBE64(rootNode) % BfsWriter::kBlockSize;
+	image->Write(reads[2] + within + 8, rootNode, 8);	// as its right link
+	reads.clear();
+	bool listed = reader.ListBlock(reader.RootBlock(), entries);
+	Check(!listed && reads.size() < 10, "tree loop: refused");
+	image.reset();
+	unlink(path.c_str());
+}
+
+
 // A superblock whose inode size is not the block size (damaged, or
 // written by someone else than BFS) is not mounted: the reader's inode
 // buffers are a block long.
@@ -797,6 +845,7 @@ main(int argc, char** argv)
 	unlink(path.c_str());
 
 	TestInodeGeometry(work);
+	TestTreeLoop(work);
 	TestSharedFolder(work);
 	TestSharedFolderFailures(work);
 	TestSharedFolderNames(work);
