@@ -66,6 +66,9 @@ protected:
 	virtual	u64					BlockCount() = 0;
 	virtual	u32					BlockSize() = 0;
 	virtual	bool				ModeSense(u8 page, std::vector<u8>& data);
+			// SYNCHRONIZE CACHE: false when the writes could not be made to
+			// last (nothing to do for devices without a write cache)
+	virtual	bool				SynchronizeCache() { return true; }
 
 			void				SetSense(u8 key, u8 asc, u8 ascq = 0);
 			void				CheckCondition(ScsiCommand& command, u8 key,
@@ -102,6 +105,7 @@ protected:
 	virtual	u64					BlockCount();
 	virtual	bool				ModeSense(u8 page, std::vector<u8>& data);
 	virtual	u32					BlockSize() { return 512; }
+	virtual	bool				SynchronizeCache();
 
 private:
 			std::unique_ptr<DiskImage> fImage;

@@ -1253,8 +1253,10 @@ public:
 		{ return !failing; }
 	virtual std::string Path() const { return "/failing.img"; }
 	virtual const char* Format() const { return "raw"; }
+	virtual bool Flush() { flushes++; return !failing; }
 
 	bool failing = true;
+	int flushes = 0;
 };
 
 
@@ -1307,6 +1309,41 @@ TestDiskWriteErrors()
 	Check(works && sStorageErrors.size() == 2,
 		"disk write errors: logged again after a write worked");
 	Log::SetSink(nullptr, nullptr);
+}
+
+
+// SYNCHRONIZE CACHE flushes the disk image; a flush that fails is a write
+// error (medium error, write error). A CD-ROM has nothing to flush.
+void
+TestScsiSynchronizeCache()
+{
+	FailingImage* image = new FailingImage;
+	image->failing = false;
+	ScsiDisk disk(std::unique_ptr<DiskImage>(image), "BeBox", "Disk");
+	disk.Reset();
+	RunScsi(disk, { 0x00, 0, 0, 0, 0, 0 });		// the unit attention
+	ScsiSense(disk);
+	auto sync = [](ScsiDevice& device) {
+		return RunScsi(device, { 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+	};
+	bool good = sync(disk) == kScsiStatusGood
+		&& image->flushes == 1;
+	Check(good, "synchronize cache: the image flushed");
+	image->failing = true;
+	Log::SetSink(StorageErrorSink, nullptr);
+	sStorageErrors.clear();
+	bool failed = sync(disk) == kScsiStatusCheckCondition
+		&& ScsiSense(disk) == 0x30c && sStorageErrors.size() == 1;
+	Log::SetSink(nullptr, nullptr);
+	Check(failed, "synchronize cache: a failed flush is a write error");
+
+	Scheduler scheduler;
+	ScsiCd cd(scheduler, 1000, "TOSHIBA", "CD-ROM XM-3401TA");
+	cd.Reset();
+	RunScsi(cd, { 0x00, 0, 0, 0, 0, 0 });
+	ScsiSense(cd);
+	Check(sync(cd) == kScsiStatusGood,
+		"synchronize cache: good on a CD-ROM");
 }
 
 
@@ -1825,6 +1862,7 @@ main()
 	TestFloppy();
 	TestScsiSelectionTimeout();
 	TestScsiDiskGeometry();
+	TestScsiSynchronizeCache();
 	TestPicPoll();
 	TestPicPollCascade();
 	TestPciNoOptionRom();
