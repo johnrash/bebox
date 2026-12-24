@@ -94,8 +94,12 @@ BfsReader::_TryVolume(u64 offset)
 		fBlockSize = _U32(super + 40);
 		fAgShift = _U32(super + 76);
 		fInodeSize = _U32(super + 64);
+		// BFS stores one inode a block: an inode size other than the
+		// block size is a damaged superblock (the inode buffers are a
+		// block long)
 		if (fBlockSize < 512 || fBlockSize > 65536
-			|| (fBlockSize & (fBlockSize - 1)) != 0 || fAgShift > 31)
+			|| (fBlockSize & (fBlockSize - 1)) != 0 || fAgShift > 31
+			|| fInodeSize != fBlockSize)
 			continue;
 		fRoot = _Run(super + 116);
 		// clean: marked so, with nothing left in the log
@@ -535,7 +539,7 @@ bool
 BfsReader::ReadAttributes(u64 block, std::vector<BfsAttribute>& attributes)
 {
 	attributes.clear();
-	std::vector<u8> raw(fInodeSize);
+	std::vector<u8> raw(fBlockSize);
 	if (!_ReadBlocks(block, 1, raw.data()) || _U32(raw.data()) != kInodeMagic)
 		return false;
 	size_t position = kSmallDataStart;

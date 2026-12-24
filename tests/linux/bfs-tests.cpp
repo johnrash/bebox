@@ -424,6 +424,60 @@ TestSharedFolderFailures(const std::string& work)
 }	// namespace
 
 
+// A superblock whose inode size is not the block size (damaged, or
+// written by someone else than BFS) is not mounted: the reader's inode
+// buffers are a block long.
+void
+TestInodeGeometry(const std::string& work)
+{
+	std::string path = work + "/geometry.img";
+	unlink(path.c_str());
+	const u64 kVolume = 64ull << 20;
+	std::string error;
+	if (!RawImage::Create(path, kVolume, error)) {
+		Check(false, "geometry: image created");
+		return;
+	}
+	std::unique_ptr<DiskImage> image = DiskImage::Open(path, false, error);
+	BfsWriter::Node root = Directory("root");
+	BfsWriter::Node file = File("file", 10);
+	file.attributes.push_back({ "BEOS:TYPE", 0x4d494d53,
+		std::vector<u8>({ 'a', '/', 'b', 0 }) });
+	root.children.push_back(file);
+	Check(BfsWriter::Write([&image](u64 offset, const void* buffer,
+			size_t length) {
+			return image->Write(offset, buffer, length);
+		}, kVolume, "Geometry", root, error), "geometry: volume written");
+	auto mountWith = [&image](u32 inodeSize) {
+		// the writer's superblock: at the start, big endian
+		u8 size[4] = { (u8)(inodeSize >> 24), (u8)(inodeSize >> 16),
+			(u8)(inodeSize >> 8), (u8)inodeSize };
+		image->Write(64, size, 4);
+		BfsReader reader([&image](u64 offset, void* buffer, size_t length) {
+			return image->Read(offset, buffer, length);
+		});
+		if (!reader.Mount(0))
+			return false;
+		// what used to write a block into an inode size buffer
+		BfsReader::RawEntries entries;
+		std::vector<BfsAttribute> attributes;
+		reader.ListBlock(reader.RootBlock(), entries);
+		for (const auto& entry : entries)
+			reader.ReadAttributes(entry.second, attributes);
+		return true;
+	};
+	Check(mountWith(BfsWriter::kBlockSize), "geometry: inode size = block "
+		"size mounts");
+	Check(!mountWith(BfsWriter::kBlockSize / 4), "geometry: smaller inode "
+		"size refused");
+	Check(!mountWith(0), "geometry: inode size 0 refused");
+	Check(!mountWith(BfsWriter::kBlockSize * 2), "geometry: larger inode "
+		"size refused");
+	image.reset();
+	unlink(path.c_str());
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -545,6 +599,7 @@ main(int argc, char** argv)
 	image.reset();
 	unlink(path.c_str());
 
+	TestInodeGeometry(work);
 	TestSharedFolder(work);
 	TestSharedFolderFailures(work);
 
