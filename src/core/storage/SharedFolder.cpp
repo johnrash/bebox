@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -113,6 +114,21 @@ Leaf(const std::string& path)
 {
 	size_t slash = path.find_last_of('/');
 	return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+
+// Files being synced back: NAME.bebox-sync.XXXXXX (mkstemp). One an
+// interrupted sync left behind is not shared with BeOS.
+const char* const kTemporarySuffix = ".bebox-sync.";
+
+
+bool
+IsSyncTemporary(const std::string& name)
+{
+	size_t length = strlen(kTemporarySuffix);
+	return name.size() > length + 6
+		&& name.compare(name.size() - 6 - length, length, kTemporarySuffix)
+			== 0;
 }
 
 
@@ -252,7 +268,8 @@ SharedFolder::_ScanFolder(const std::string& relative, BfsWriter::Node& node,
 	std::vector<std::string> names;
 	while (struct dirent* entry = readdir(dir)) {
 		std::string name = entry->d_name;
-		if (name != "." && name != ".." && name.size() <= 255)
+		if (name != "." && name != ".." && name.size() <= 255
+			&& !IsSyncTemporary(name))
 			names.push_back(name);
 	}
 	closedir(dir);
@@ -635,13 +652,15 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 				// changed on both sides: the host keeps its version
 				target = ConflictName(host);
 			}
-			std::string temporary = target + ".bebox-sync";
-			int fd = open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC,
-				(stat.mode & 0777) | 0600);
+			// a new file of its own beside the target (never one of the
+			// host's), renamed over the target when complete
+			std::string temporary = target + kTemporarySuffix + "XXXXXX";
+			int fd = mkstemp(&temporary[0]);
 			if (fd < 0) {
 				failed(target, errno);
 				continue;
 			}
+			fchmod(fd, (stat.mode & 0777) | 0600);
 			bool readOk = true;
 			int writeError = 0;
 			for (u64 offset = 0; offset < stat.size; ) {

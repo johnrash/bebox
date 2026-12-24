@@ -13,6 +13,8 @@
 #include "core/storage/DiskImage.h"
 #include "core/storage/SharedFolder.h"
 
+#include <dirent.h>
+
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -492,6 +494,70 @@ TestSharedFolderNames(const std::string& work)
 }
 
 
+// The file a sync writes before renaming it over its target is a new one
+// of its own: a host file named like it ("notes.bebox-sync") is left
+// alone, and one an interrupted sync left behind is not shared.
+void
+TestSharedFolderTemporary(const std::string& work)
+{
+	std::string folder = work + "/temporary";
+	std::string image = work + "/temporary.qcow2";
+	system(("rm -rf '" + folder + "' '" + image + "' '" + image
+		+ ".snapshot'").c_str());
+	mkdir(folder.c_str(), 0755);
+	WriteText(folder + "/notes", "notes");
+	SharedFolder share(folder, image);
+	std::string report, error;
+	Check(share.Prepare(report, error), "temporary: volume built");
+	WriteText(folder + "/notes.bebox-sync", "precious");
+
+	BfsWriter::Node root;
+	root.directory = true;
+	root.name = "temporary";
+	root.children.push_back(TextNode("notes", "notes edited in BeOS"));
+	{
+		std::unique_ptr<DiskImage> disk = DiskImage::Open(image, false,
+			error);
+		Check(disk && BfsWriter::Write([&disk](u64 offset, const void* buffer,
+				size_t length) {
+				return disk->Write(offset, buffer, length);
+			}, disk->Size(), "temporary", root, error),
+			"temporary: volume changed");
+	}
+	Check(share.Sync(report, error), "temporary: synced" + (error.empty()
+		? std::string() : ": " + error));
+	Check(ReadText(folder + "/notes") == "notes edited in BeOS",
+		"temporary: the edit synced");
+	Check(ReadText(folder + "/notes.bebox-sync") == "precious",
+		"temporary: the host's notes.bebox-sync kept");
+	int files = 0;
+	if (DIR* dir = opendir(folder.c_str())) {
+		while (struct dirent* entry = readdir(dir))
+			files += entry->d_name[0] != '.';
+		closedir(dir);
+	}
+	Check(files == 2, "temporary: no temporary file left");
+
+	// left behind by an interrupted sync: not on the next volume
+	WriteText(folder + "/notes.bebox-sync.a1B2c3", "half written");
+	SharedFolder next(folder, image);
+	Check(next.Prepare(report, error), "temporary: next volume built");
+	std::unique_ptr<DiskImage> disk = DiskImage::Open(image, true, error);
+	BfsReader reader([&disk](u64 offset, void* buffer, size_t length) {
+		return disk->Read(offset, buffer, length);
+	});
+	std::vector<u64> volumes = reader.FindVolumes(std::vector<u64>());
+	BfsReader::RawEntries entries;
+	bool listed = !volumes.empty() && reader.Mount(volumes[0])
+		&& reader.ListBlock(reader.RootBlock(), entries);
+	bool leftOver = false;
+	for (const auto& entry : entries)
+		leftOver |= entry.first == "notes.bebox-sync.a1B2c3";
+	Check(listed && entries.size() == 2 && !leftOver,
+		"temporary: a left over temporary file is not shared");
+}
+
+
 // A superblock whose inode size is not the block size (damaged, or
 // written by someone else than BFS) is not mounted: the reader's inode
 // buffers are a block long.
@@ -671,6 +737,7 @@ main(int argc, char** argv)
 	TestSharedFolder(work);
 	TestSharedFolderFailures(work);
 	TestSharedFolderNames(work);
+	TestSharedFolderTemporary(work);
 
 	printf("%d failures\n", sFailures);
 	return sFailures == 0 ? 0 : 1;
