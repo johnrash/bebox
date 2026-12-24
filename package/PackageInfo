@@ -12,10 +12,10 @@ licenses		"MIT"
 # system packages.
 
 provides {
-	bebox = 1.1
-	app:BeBox = 1.1
-	cmd:bebox_img = 1.1
-	cmd:bebox_headless = 1.1
+	bebox = 1.3
+	app:BeBox = 1.3
+	cmd:bebox_img = 1.3
+	cmd:bebox_headless = 1.3
 }
 
 requires {
