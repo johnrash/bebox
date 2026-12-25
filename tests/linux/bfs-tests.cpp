@@ -723,6 +723,95 @@ TestInodeGeometry(const std::string& work)
 }
 
 
+// Damaged streams cost no more than reading the volume: an indirect run
+// array as long as a run can be (read once, not once a block), a
+// directory whose leaves are a long chain of tiny nodes.
+void
+TestDamagedStreams()
+{
+	const u64 kVolume = 64ull << 20;
+	const u32 kBlock = BfsWriter::kBlockSize;
+	std::vector<u8> bytes(kVolume);
+	BfsWriter::Node root = Directory("root");
+	BfsWriter::Node many = Directory("many");
+	for (int i = 0; i < 20; i++)
+		many.children.push_back(File("e" + std::to_string(i), 1));
+	root.children.push_back(many);
+	root.children.push_back(File("data", 1 << 20));
+	std::string error;
+	Check(BfsWriter::Write([&bytes](u64 offset, const void* buffer,
+			size_t length) {
+			memcpy(bytes.data() + offset, buffer, length);
+			return true;
+		}, kVolume, "Streams", root, error), "streams: volume written");
+	u64 readBytes = 0;
+	BfsReader reader([&](u64 offset, void* buffer, size_t length) {
+		readBytes += length;
+		if (readBytes > (1ull << 30) || offset + length > bytes.size())
+			return false;
+		memcpy(buffer, bytes.data() + offset, length);
+		return true;
+	});
+	reader.Mount(0);
+	u64 manyBlock = root.children[0].inodeBlock;
+	u64 dataBlock = root.children[1].inodeBlock;
+	u32 agShift = LoadBE32(&bytes[76]);
+	auto putRun = [agShift](u8* p, u64 block, u16 length) {
+		u32 group = (u32)(block >> agShift);
+		StoreBE32(p, group);
+		StoreBE16(p + 4, (u16)(block - ((u64)group << agShift)));
+		StoreBE16(p + 6, length);
+	};
+	const u64 kFree = (32ull << 20) / kBlock;		// unused by the writer
+
+	// the file's one run moved to an indirect array of 16383 blocks
+	u8* inode = &bytes[dataBlock * kBlock];
+	u8 run[8];
+	memcpy(run, inode + 72, 8);
+	memset(inode + 72, 0, 96);
+	StoreBE64(inode + 168, 0);
+	putRun(inode + 176, kFree, 16383);
+	StoreBE64(inode + 184, 1 << 20);
+	memcpy(&bytes[kFree * kBlock], run, 8);
+	std::vector<u8> buffer(1 << 20);
+	readBytes = 0;
+	bool read = reader.ReadAt(dataBlock, 0, buffer.data(), buffer.size());
+	Check(read && buffer[0] == Pattern("data", 0)
+		&& buffer[(1 << 20) - 1] == Pattern("data", (1 << 20) - 1)
+		&& readBytes < (2u << 20), "streams: a long indirect array read "
+		"once (" + std::to_string(readBytes >> 10) + " KB)");
+
+	// the directory: a 16 MB stream of 64 byte leaves, one entry each
+	inode = &bytes[manyBlock * kBlock];
+	memset(inode + 72, 0, 96);
+	putRun(inode + 72, kFree, 8192);
+	StoreBE64(inode + 168, 8192ull * kBlock);
+	StoreBE64(inode + 208, 8192ull * kBlock);
+	u8* tree = &bytes[kFree * kBlock];
+	memset(tree, 0, 8192ull * kBlock);
+	StoreBE32(tree, 0x69f6c2e8);
+	StoreBE32(tree + 4, 64);
+	StoreBE64(tree + 16, 64);
+	StoreBE64(tree + 32, 8192ull * kBlock);
+	for (u64 node = 64; node < 8192ull * kBlock; node += 64) {
+		u8* p = tree + node;
+		StoreBE64(p + 8, node + 64 < 8192ull * kBlock ? node + 64
+			: ~(u64)0);
+		StoreBE64(p + 16, ~(u64)0);
+		StoreBE16(p + 24, 1);
+		StoreBE16(p + 26, 1);
+		p[28] = 'a';
+		StoreBE16(p + 32, 1);
+		StoreBE64(p + 34, manyBlock);
+	}
+	BfsReader::RawEntries entries;
+	readBytes = 0;
+	bool listed = reader.ListBlock(manyBlock, entries);
+	Check(!listed && readBytes <= 4 * kVolume + (64u << 20),
+		"streams: a chain of tiny leaves refused after reading "
+		+ std::to_string(readBytes >> 20) + " MB");
+}
+
 int
 main(int argc, char** argv)
 {
@@ -845,6 +934,7 @@ main(int argc, char** argv)
 	unlink(path.c_str());
 
 	TestInodeGeometry(work);
+	TestDamagedStreams();
 	TestTreeLoop(work);
 	TestSharedFolder(work);
 	TestSharedFolderFailures(work);

@@ -95,12 +95,14 @@ BfsReader::_TryVolume(u64 offset)
 		fBlockSize = _U32(super + 40);
 		fAgShift = _U32(super + 76);
 		fInodeSize = _U32(super + 64);
+		fBlocks = _U64(super + 48);
 		// BFS stores one inode a block: an inode size other than the
 		// block size is a damaged superblock (the inode buffers are a
 		// block long)
 		if (fBlockSize < 512 || fBlockSize > 65536
 			|| (fBlockSize & (fBlockSize - 1)) != 0 || fAgShift > 31
-			|| fInodeSize != fBlockSize)
+			|| fInodeSize != fBlockSize
+			|| fBlocks == 0 || fBlocks > ((u64)1 << 48))
 			continue;
 		fRoot = _Run(super + 116);
 		// clean: marked so, with nothing left in the log
@@ -109,6 +111,10 @@ BfsReader::_TryVolume(u64 offset)
 		fName.assign((const char*)super,
 			strnlen((const char*)super, 32));
 		fVolume = offset;
+		fIndirect = IndirectRuns();
+		fReadLimit = 4 * fBlocks * fBlockSize + (64u << 20);
+		fReadSoFar = 0;
+		fOuterKey = fInnerKey = ~(u64)0;
 		return true;
 	}
 	return false;
@@ -157,6 +163,13 @@ BfsReader::Mount(u64 volume)
 bool
 BfsReader::_ReadBlocks(u64 block, u32 count, void* buffer)
 {
+	// nothing outside the volume (a damaged block number could also wrap
+	// around to a byte offset inside it)
+	if (block >= fBlocks || count > fBlocks - block)
+		return false;
+	fReadSoFar += (u64)count * fBlockSize;
+	if (fReadSoFar > fReadLimit)
+		return false;
 	return fRead(fVolume + block * fBlockSize, buffer,
 		(size_t)count * fBlockSize);
 }
@@ -186,6 +199,33 @@ BfsReader::_ReadInode(u64 block, Inode& inode)
 	inode.doubleIndirect = _Run(p + 192);
 	inode.maxDoubleIndirectRange = _U64(p + 200);
 	inode.size = _U64(p + 208);
+	// BFS has no sparse files: no stream is larger than the volume
+	return inode.size <= fBlocks * fBlockSize;
+}
+
+
+bool
+BfsReader::_InVolume(const BlockRun& run) const
+{
+	u64 start = _BlockOf(run);
+	return run.length > 0 && start < fBlocks && run.length <= fBlocks - start;
+}
+
+
+// A run array (double indirect: 4 blocks), read again only when another
+// one is asked for.
+bool
+BfsReader::_CachedArray(const BlockRun& run, u32 count, u64& key,
+	std::vector<u8>& data)
+{
+	u64 block = _BlockOf(run);
+	if (key == block && data.size() == (size_t)count * fBlockSize)
+		return true;
+	key = ~(u64)0;
+	data.resize((size_t)count * fBlockSize);
+	if (!_ReadBlocks(block, count, data.data()))
+		return false;
+	key = block;
 	return true;
 }
 
@@ -207,24 +247,59 @@ BfsReader::_FindBlock(const Inode& inode, u64 offset, u64& block)
 		return false;
 	}
 	if (offset < inode.maxIndirectRange) {
-		// the indirect run holds an array of block runs
-		std::vector<u8> runs((size_t)inode.indirect.length * fBlockSize);
-		if (!_ReadBlocks(_BlockOf(inode.indirect), inode.indirect.length,
-				runs.data()))
-			return false;
-		u64 position = inode.maxDirectRange;
-		for (size_t i = 0; i + 8 <= runs.size(); i += 8) {
-			BlockRun run = _Run(&runs[i]);
-			if (run.length == 0)
-				break;
-			u64 runBytes = (u64)run.length * fBlockSize;
-			if (offset < position + runBytes) {
-				block = _BlockOf(run) + (offset - position) / fBlockSize;
-				return true;
-			}
-			position += runBytes;
+		// The indirect run holds an array of block runs: any length (BFS
+		// sets no limit), decoded block by block as far as 'offset' and
+		// kept for the next blocks of the stream.
+		IndirectRuns& cache = fIndirect;
+		u64 array = _BlockOf(inode.indirect);
+		if (!cache.valid || cache.array != array
+			|| cache.length != inode.indirect.length
+			|| cache.start != inode.maxDirectRange) {
+			cache = IndirectRuns();
+			cache.valid = true;
+			cache.array = array;
+			cache.length = inode.indirect.length;
+			cache.start = inode.maxDirectRange;
 		}
-		return false;
+		u32 perBlock = fBlockSize / 8;
+		u64 entries = (u64)inode.indirect.length * perBlock;
+		u64 position = cache.runs.empty() ? cache.start
+			: cache.runs.back().first;
+		// each run at least a block long: at most offset / block size
+		// entries to decode
+		while (position <= offset && !cache.done) {
+			if (cache.next >= entries) {
+				cache.done = true;
+				break;
+			}
+			u64 dataBlock = cache.next / perBlock;
+			if (cache.dataBlock != dataBlock) {
+				cache.data.resize(fBlockSize);
+				if (!_ReadBlocks(array + dataBlock, 1, cache.data.data())) {
+					cache.dataBlock = ~(u64)0;
+					return false;
+				}
+				cache.dataBlock = dataBlock;
+			}
+			BlockRun run = _Run(&cache.data[(cache.next % perBlock) * 8]);
+			cache.next++;
+			if (run.length == 0) {
+				cache.done = true;
+				break;
+			}
+			position += (u64)run.length * fBlockSize;
+			cache.runs.push_back(std::make_pair(position, run));
+		}
+		auto found = std::upper_bound(cache.runs.begin(), cache.runs.end(),
+			offset, [](u64 value, const std::pair<u64, BlockRun>& item) {
+				return value < item.first;
+			});
+		if (found == cache.runs.end() || !_InVolume(found->second))
+			return false;
+		u64 runStart = found == cache.runs.begin() ? cache.start
+			: (found - 1)->first;
+		block = _BlockOf(found->second) + (offset - runStart) / fBlockSize;
+		return true;
 	}
 	if (offset < inode.maxDoubleIndirectRange) {
 		// Each double indirect run points to an array (4 blocks) of runs
@@ -235,14 +310,13 @@ BfsReader::_FindBlock(const Inode& inode, u64 offset, u64& block)
 		u64 indirectSize = directSize * kArrayBlocks * runsPerBlock;
 		u64 relative = offset - inode.maxIndirectRange;
 		u64 index = relative / indirectSize;
-		std::vector<u8> outer((size_t)kArrayBlocks * fBlockSize);
-		if (!_ReadBlocks(_BlockOf(inode.doubleIndirect), kArrayBlocks,
-				outer.data()) || index * 8 + 8 > outer.size())
+		if (!_CachedArray(inode.doubleIndirect, kArrayBlocks, fOuterKey,
+				fOuter) || index * 8 + 8 > fOuter.size())
 			return false;
-		BlockRun array = _Run(&outer[index * 8]);
-		std::vector<u8> inner((size_t)kArrayBlocks * fBlockSize);
-		if (!_ReadBlocks(_BlockOf(array), kArrayBlocks, inner.data()))
+		BlockRun array = _Run(&fOuter[index * 8]);
+		if (!_CachedArray(array, kArrayBlocks, fInnerKey, fInner))
 			return false;
+		const std::vector<u8>& inner = fInner;
 		u64 within = relative % indirectSize;
 		u64 runIndex = within / directSize;
 		if (runIndex * 8 + 8 > inner.size())
@@ -277,6 +351,16 @@ BfsReader::_ReadStream(const Inode& inode, u64 offset, void* buffer,
 }
 
 
+// A B+tree node offset: after the header, at a multiple of the node size,
+// inside the tree.
+bool
+BfsReader::_ValidNode(u64 node, u32 nodeSize, u64 limit) const
+{
+	return node != kTreeNull && node >= nodeSize && node % nodeSize == 0
+		&& node <= limit && nodeSize <= limit - node;
+}
+
+
 // B+tree directory lookup: descend from the root (interior nodes lead to
 // the first key not less than the name, else the overflow link) to a
 // leaf holding the name's inode block.
@@ -284,7 +368,7 @@ bool
 BfsReader::_Lookup(const Inode& directory, const std::string& name,
 	u64& block)
 {
-	u8 header[32];
+	u8 header[40];
 	if (!_ReadStream(directory, 0, header, sizeof(header))
 		|| _U32(header) != kTreeMagic)
 		return false;
@@ -292,10 +376,14 @@ BfsReader::_Lookup(const Inode& directory, const std::string& name,
 	u64 node = _U64(header + 16);
 	if (nodeSize < 64 || nodeSize > 65536)
 		return false;
+	// where nodes can be: the tree's size (the stream's, or the header's
+	// maximum), no more than the volume
+	u64 limit = std::min(fBlocks * fBlockSize,
+		std::max(directory.size, _U64(header + 32)));
 	std::vector<u8> data(nodeSize);
 	for (int depth = 0; depth < 32; depth++) {
-		if (node == kTreeNull || !_ReadStream(directory, node, data.data(),
-				nodeSize))
+		if (!_ValidNode(node, nodeSize, limit)
+			|| !_ReadStream(directory, node, data.data(), nodeSize))
 			return false;
 		const u8* p = data.data();
 		u64 overflow = _U64(p + 16);
@@ -409,7 +497,7 @@ bool
 BfsReader::_TreeEntries(const Inode& directory, RawEntries& entries)
 {
 	entries.clear();
-	u8 header[32];
+	u8 header[40];
 	if (!_ReadStream(directory, 0, header, sizeof(header))
 		|| _U32(header) != kTreeMagic)
 		return false;
@@ -417,10 +505,14 @@ BfsReader::_TreeEntries(const Inode& directory, RawEntries& entries)
 	u64 node = _U64(header + 16);
 	if (nodeSize < 64 || nodeSize > 65536)
 		return false;
+	// where nodes can be: the tree's size (the stream's, or the header's
+	// maximum), no more than the volume
+	u64 limit = std::min(fBlocks * fBlockSize,
+		std::max(directory.size, _U64(header + 32)));
 	std::vector<u8> data(nodeSize);
 	// down to the leftmost leaf
 	for (int depth = 0; ; depth++) {
-		if (depth == 32 || node == kTreeNull
+		if (depth == 32 || !_ValidNode(node, nodeSize, limit)
 			|| !_ReadStream(directory, node, data.data(), nodeSize))
 			return false;
 		const u8* p = data.data();
@@ -433,11 +525,12 @@ BfsReader::_TreeEntries(const Inode& directory, RawEntries& entries)
 		node = count > 0 && valuesAt + 8 <= nodeSize ? _U64(p + valuesAt)
 			: _U64(p + 16);
 	}
-	// each leaf once: a damaged right link may lead back (a loop), and
-	// there are no more nodes than the tree's stream holds
+	// Each leaf once: a damaged right link may lead back (a loop). Nodes
+	// are at multiples of the node size within the tree, and every entry
+	// has an inode block of its own: no more entries than the volume has
+	// blocks.
 	std::set<u64> leaves;
-	u64 nodes = directory.size / nodeSize + 1;
-	while (leaves.insert(node).second && leaves.size() <= nodes) {
+	while (leaves.insert(node).second) {
 		const u8* p = data.data();
 		u16 count = _U16(p + 24);
 		u16 keyLength = _U16(p + 26);
@@ -454,10 +547,13 @@ BfsReader::_TreeEntries(const Inode& directory, RawEntries& entries)
 				std::string((const char*)p + 28 + start, end - start),
 				_U64(p + valuesAt + (size_t)i * 8)));
 		}
+		if (entries.size() > fBlocks)
+			return false;
 		u64 right = _U64(p + 8);
 		if (right == kTreeNull)
 			return true;
-		if (!_ReadStream(directory, right, data.data(), nodeSize))
+		if (!_ValidNode(right, nodeSize, limit)
+			|| !_ReadStream(directory, right, data.data(), nodeSize))
 			return false;
 		node = right;
 	}
@@ -580,11 +676,16 @@ BfsReader::ReadAttributes(u64 block, std::vector<BfsAttribute>& attributes)
 	if (!_ReadInode(_BlockOf(inode.attributes), directory)
 		|| !_TreeEntries(directory, entries))
 		return false;
+	std::set<u64> seen;
+	u64 total = 0;
 	for (const auto& item : entries) {
 		Inode attributeInode;
-		if (!_ReadInode(item.second, attributeInode)
-			|| attributeInode.size > (16u << 20))
+		if (!seen.insert(item.second).second
+			|| !_ReadInode(item.second, attributeInode)
+			|| attributeInode.size > (16u << 20)
+			|| attributeInode.size > fBlocks * fBlockSize - total)
 			continue;
+		total += attributeInode.size;
 		BfsAttribute attribute;
 		attribute.name = item.first;
 		attribute.type = attributeInode.type;

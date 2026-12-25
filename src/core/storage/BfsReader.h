@@ -63,6 +63,10 @@ public:
 
 			// Access by inode block (walking a whole volume).
 			bool				IsClean() const { return fClean; }
+			u64					VolumeBlocks() const { return fBlocks; }
+			// More was read than a whole volume needs: damaged.
+			bool				ReadLimitReached() const
+									{ return fReadSoFar > fReadLimit; }
 			u64					RootBlock() const
 									{ return _BlockOf(fRoot); }
 			bool				StatInode(u64 block, Stat& stat);
@@ -126,6 +130,11 @@ private:
 									void* buffer, size_t length);
 			bool				_FindBlock(const Inode& inode, u64 offset,
 									u64& block);
+			bool				_InVolume(const BlockRun& run) const;
+			bool				_CachedArray(const BlockRun& run, u32 count,
+									u64& key, std::vector<u8>& data);
+			bool				_ValidNode(u64 node, u32 nodeSize,
+									u64 limit) const;
 			bool				_TreeEntries(const Inode& directory,
 									RawEntries& entries);
 			bool				_Lookup(const Inode& directory,
@@ -144,9 +153,37 @@ private:
 			u32					fBlockSize;
 			u32					fAgShift;
 			u32					fInodeSize;
+			u64					fBlocks = 0;
+			// Reading a whole volume takes each structure about once: a
+			// damaged one that makes the reader go round and round stops
+			// at a few times the volume's size.
+			u64					fReadLimit = 0;
+			u64					fReadSoFar = 0;
 			BlockRun			fRoot;
 			std::string			fName;
 			bool				fClean = false;
+
+			// The runs of the last indirect array, decoded as far as a
+			// read needed them (a file is read from start to end: each
+			// array block once, not once a file block).
+			struct IndirectRuns {
+				bool			valid = false;
+				u64				array = 0;		// first block, length
+				u32				length = 0;
+				u64				start = 0;		// the stream offset it starts
+				// end offset of each run, and the run
+				std::vector<std::pair<u64, BlockRun> > runs;
+				u64				next = 0;		// array entry to decode
+				bool			done = false;
+				u64				dataBlock = ~(u64)0;
+				std::vector<u8>	data;			// the array block 'dataBlock'
+			};
+			IndirectRuns		fIndirect;
+			// the last double indirect arrays read (4 blocks each)
+			u64					fOuterKey = ~(u64)0;
+			std::vector<u8>		fOuter;
+			u64					fInnerKey = ~(u64)0;
+			std::vector<u8>		fInner;
 };
 
 }	// namespace bebox
