@@ -10,6 +10,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -32,6 +33,39 @@ namespace bebox {
 void (*SharedFolder::sFlushHost)() = ::sync;
 
 namespace {
+
+// Folders as deep as a BeOS path allows (1024 bytes: 512 levels of one
+// letter); deeper ones are not shared.
+const int kMaxDepth = 512;
+
+// Sharing and syncing go down the folders recursively: they run on a
+// thread of their own with a stack for that, whatever thread calls them
+// (a job thread on Haiku has 256 KB; 16 MB is Haiku's most).
+const size_t kWorkStack = 16 << 20;
+
+bool
+OnOwnStack(const std::function<bool()>& work)
+{
+	struct Job {
+		const std::function<bool()>* work;
+		bool result;
+	} job = { &work, false };
+	pthread_attr_t attributes;
+	pthread_t thread;
+	if (pthread_attr_init(&attributes) != 0)
+		return work();
+	bool started = pthread_attr_setstacksize(&attributes, kWorkStack) == 0
+		&& pthread_create(&thread, &attributes, [](void* data) -> void* {
+			Job* job = (Job*)data;
+			job->result = (*job->work)();
+			return nullptr;
+		}, &job) == 0;
+	pthread_attr_destroy(&attributes);
+	if (!started)
+		return work();
+	pthread_join(thread, nullptr);
+	return job.result;
+}
 
 constexpr u32
 Code(const char (&c)[5])
@@ -255,7 +289,8 @@ SharedFolder::SharedFolder(const std::string& folder, const std::string& image,
 	:
 	fFolder(folder),
 	fImage(image),
-	fAttributes(attributes)
+	fAttributes(attributes),
+	fTooDeep(0)
 {
 	while (fFolder.size() > 1 && fFolder.back() == '/')
 		fFolder.pop_back();
@@ -335,7 +370,7 @@ SharedFolder::_WriteHostAttributes(const std::string& path,
 
 bool
 SharedFolder::_ScanFolder(const std::string& relative, BfsWriter::Node& node,
-	u64& bytes, std::string& error)
+	u64& bytes, int depth, std::string& error)
 {
 	std::string path = fFolder + relative;
 	DIR* dir = opendir(path.c_str());
@@ -366,10 +401,14 @@ SharedFolder::_ScanFolder(const std::string& relative, BfsWriter::Node& node,
 		Record record;
 		record.hostModified = ModifiedNs(st);
 		if (S_ISDIR(st.st_mode)) {
+			if (depth + 1 >= kMaxDepth) {
+				fTooDeep++;
+				continue;
+			}
 			child.directory = true;
 			record.directory = true;
 			child.attributes = _HostAttributes(full);
-			if (!_ScanFolder(childRelative, child, bytes, error))
+			if (!_ScanFolder(childRelative, child, bytes, depth + 1, error))
 				return false;
 		} else if (S_ISREG(st.st_mode) && !IsSyncTemporary(name)) {
 			child.size = (u64)st.st_size;
@@ -453,7 +492,8 @@ SharedFolder::_Build(std::string& error)
 	root.modified = root.created = st.st_mtim.tv_sec;
 	root.attributes = _HostAttributes(fFolder);
 	u64 bytes = 0;
-	if (!_ScanFolder("", root, bytes, error))
+	fTooDeep = 0;
+	if (!_ScanFolder("", root, bytes, 0, error))
 		return false;
 
 	// room to grow: twice the content and 512 MB, at least 1 GB
@@ -630,6 +670,13 @@ UnreadableSnapshot(const std::string& folder, const std::string& image)
 bool
 SharedFolder::Prepare(std::string& report, std::string& error)
 {
+	return OnOwnStack([&]() { return _Prepare(report, error); });
+}
+
+
+bool
+SharedFolder::_Prepare(std::string& report, std::string& error)
+{
 	report.clear();
 	struct stat st;
 	bool leftOver = stat((fImage + ".snapshot").c_str(), &st) == 0
@@ -644,7 +691,7 @@ SharedFolder::Prepare(std::string& report, std::string& error)
 		}
 		std::string syncReport;
 		std::string syncError;
-		if (!Sync(syncReport, syncError)) {
+		if (!_SyncBack(syncReport, syncError)) {
 			// not cleanly unmounted: BeOS gets the volume back to repair
 			if (_LoadSnapshot()) {
 				report = syncError;
@@ -653,7 +700,17 @@ SharedFolder::Prepare(std::string& report, std::string& error)
 		} else
 			report = syncReport;
 	}
-	return _Build(error);
+	if (!_Build(error))
+		return false;
+	if (fTooDeep > 0) {
+		if (!report.empty())
+			report += " ";
+		report += "Shared folder \"" + Leaf(fFolder) + "\": "
+			+ std::to_string(fTooDeep) + " folder(s) more than "
+			+ std::to_string(kMaxDepth) + " levels deep are not shared "
+			"(BeOS cannot open them).";
+	}
+	return true;
 }
 
 
@@ -662,6 +719,13 @@ SharedFolder::Prepare(std::string& report, std::string& error)
 
 bool
 SharedFolder::Sync(std::string& report, std::string& error)
+{
+	return OnOwnStack([&]() { return _SyncBack(report, error); });
+}
+
+
+bool
+SharedFolder::_SyncBack(std::string& report, std::string& error)
 {
 	report.clear();
 	if (!_LoadSnapshot()) {
@@ -730,7 +794,6 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 	// holds.
 	std::set<u64> inodes;
 	inodes.insert(reader.RootBlock());
-	const int kMaxDepth = 512;
 	u64 dataLeft = volume.Size();
 
 	// BeOS replaced a file by a folder: the host's file, set aside until

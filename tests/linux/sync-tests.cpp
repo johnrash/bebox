@@ -20,7 +20,9 @@
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
+#include <climits>
 #include <functional>
+#include <pthread.h>
 #include <set>
 #include <string>
 #include <sys/stat.h>
@@ -648,6 +650,96 @@ TestFlush(const std::string& work)
 	close(pipeEnds[1]);
 	Check(!FlushToDisk(pipeEnds[1], "closed"), "flush: a real error is one");
 }
+
+// Runs 'work' on a thread with a stack of 'size' bytes (as the app's job
+// thread: 256 KB on Haiku).
+void
+OnSmallStack(size_t size, const std::function<void()>& work)
+{
+	pthread_attr_t attributes;
+	pthread_attr_init(&attributes);
+	pthread_attr_setstacksize(&attributes, size);
+	pthread_t thread;
+	auto run = [](void* data) -> void* {
+		(*(const std::function<void()>*)data)();
+		return nullptr;
+	};
+	if (pthread_create(&thread, &attributes, run, (void*)&work) == 0)
+		pthread_join(thread, nullptr);
+	else
+		Check(false, "deep: a thread to run on");
+	pthread_attr_destroy(&attributes);
+}
+
+
+// Folders as deep as a BeOS path allows (512 levels of one letter), on the
+// host and on the volume, shared and synced from a thread with a small
+// stack.
+void
+TestDeepFolders(const std::string& work)
+{
+	Share share(work, "deep");
+	// as deep as the host's paths allow too (Haiku: 1024 bytes), room
+	// left for a temporary file's name
+	char* real = realpath(share.folder.c_str(), nullptr);
+	int room = (int)(PATH_MAX - 1 - (real != nullptr ? strlen(real)
+		: share.folder.size()) - 40) / 2;
+	free(real);
+	const int kLevels = std::min(500, room);
+	std::string path = share.folder;
+	for (int i = 0; i < kLevels; i++) {
+		path += "/d";
+		mkdir(path.c_str(), 0755);
+	}
+	WriteText(path + "/bottom.txt", "host");
+	bool prepared = false, synced = false;
+	std::string report, error;
+	SharedFolder shared(share.folder, share.image);
+	OnSmallStack(256 << 10, [&]() {
+		prepared = shared.Prepare(report, error);
+	});
+	Check(prepared, "deep: " + std::to_string(kLevels) + " host folders shared ("
+		+ error + ")");
+
+	// BeOS made a file at the bottom
+	BfsWriter::Node root = FolderNode("deep");
+	BfsWriter::Node* node = &root;
+	for (int i = 0; i < kLevels; i++) {
+		node->children.push_back(FolderNode("d"));
+		node = &node->children.back();
+	}
+	node->children.push_back(TextNode("bottom.txt", "host"));
+	node->children.push_back(TextNode("beos.txt", "from BeOS"));
+	Rewrite(share.image, root);
+	OnSmallStack(256 << 10, [&]() {
+		synced = shared.Sync(report, error);
+	});
+	Check(synced && ReadText(path + "/beos.txt") == "from BeOS",
+		"deep: " + std::to_string(kLevels) + " folders on the volume synced ("
+		+ error + ")");
+
+	// deeper on the host than BeOS can go: shared without those (where
+	// the host's paths allow it)
+	if (room < 520) {
+		printf("skip: deep: more than 512 levels (paths of %d bytes)\n",
+			PATH_MAX);
+		return;
+	}
+	Share deeper(work, "deeper");
+	path = deeper.folder;
+	for (int i = 0; i < 520; i++) {
+		path += "/d";
+		mkdir(path.c_str(), 0755);
+	}
+	SharedFolder more(deeper.folder, deeper.image);
+	error.clear();
+	OnSmallStack(256 << 10, [&]() {
+		prepared = more.Prepare(report, error);
+	});
+	Check(prepared && report.find("not shared") != std::string::npos,
+		"deep: 520 host folders shared but the deepest (" + report + error
+		+ ")");
+}
 }	// namespace
 
 
@@ -670,6 +762,7 @@ main(int argc, char** argv)
 		{ "conflict", TestLongConflict },
 		{ "replace", TestFolderAndFile },
 		{ "flush", TestFlush },
+		{ "deep", TestDeepFolders },
 	};
 	for (const auto& test : tests) {
 		if (only.empty() || only == test.name)
