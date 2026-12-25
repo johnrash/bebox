@@ -400,6 +400,52 @@ TestNames(const std::string& work)
 	Check(synced && all, "names: names of 237 to 255 bytes synced ("
 		+ error + ")");
 }
+
+// A file changed on both sides whose name is too long for " (BeBox)":
+// the copy's name is shortened, whole UTF-8 characters only.
+void
+TestLongConflict(const std::string& work)
+{
+	Share share(work, "conflict");
+	std::string name;
+	for (int i = 0; i < 125; i++)
+		name += "\xc3\xa9";		// é: 250 bytes
+	name += ".txt";
+	WriteText(share.folder + "/" + name, "host");
+	SharedFolder shared(share.folder, share.image);
+	std::string report, error;
+	shared.Prepare(report, error);
+	WriteText(share.folder + "/" + name, "host, edited");
+	BfsWriter::Node root = FolderNode("conflict");
+	root.children.push_back(TextNode(name, "BeOS, edited"));
+	Rewrite(share.image, root);
+	bool synced = shared.Sync(report, error);
+	std::string copy;
+	if (DIR* dir = opendir(share.folder.c_str())) {
+		while (struct dirent* entry = readdir(dir)) {
+			std::string found = entry->d_name;
+			if (found.find("(BeBox)") != std::string::npos)
+				copy = found;
+		}
+		closedir(dir);
+	}
+	bool whole = true;		// no character cut in two
+	for (size_t i = 0; i < copy.size(); ) {
+		u8 c = copy[i];
+		size_t length = c < 0x80 ? 1 : (c & 0xe0) == 0xc0 ? 2 : 0;
+		if (length == 0 || i + length > copy.size()
+			|| (length == 2 && ((u8)copy[i + 1] & 0xc0) != 0x80)) {
+			whole = false;
+			break;
+		}
+		i += length;
+	}
+	Check(synced && !copy.empty() && copy.size() <= 255 && whole
+		&& ReadText(share.folder + "/" + copy) == "BeOS, edited"
+		&& ReadText(share.folder + "/" + name) == "host, edited",
+		"conflict: copy of a long name (" + std::to_string(copy.size())
+			+ " bytes) " + error);
+}
 }	// namespace
 
 
@@ -419,6 +465,7 @@ main(int argc, char** argv)
 		{ "snapshot", TestSnapshotCut },
 		{ "permissions", TestPermissions },
 		{ "names", TestNames },
+		{ "conflict", TestLongConflict },
 	};
 	for (const auto& test : tests) {
 		if (only.empty() || only == test.name)

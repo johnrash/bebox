@@ -212,16 +212,32 @@ Printable(const std::string& name)
 }
 
 
-// "NAME (BeBox)", numbered when that exists too.
+// "NAME (BeBox)", numbered when that exists too. A name too long for the
+// host (255 bytes) is shortened, never in the middle of a UTF-8
+// character.
 std::string
 ConflictName(const std::string& path)
 {
-	std::string base = path + " (BeBox)";
+	size_t slash = path.find_last_of('/');
+	std::string folder = slash == std::string::npos ? std::string()
+		: path.substr(0, slash + 1);
+	std::string leaf = slash == std::string::npos ? path
+		: path.substr(slash + 1);
+	auto named = [&](const std::string& suffix) {
+		size_t keep = leaf.size();
+		if (keep + suffix.size() > 255) {
+			keep = 255 - suffix.size();
+			while (keep > 0 && ((u8)leaf[keep] & 0xc0) == 0x80)
+				keep--;
+		}
+		return folder + leaf.substr(0, keep) + suffix;
+	};
+	std::string base = named(" (BeBox)");
 	struct stat st;
 	if (lstat(base.c_str(), &st) != 0)
 		return base;
 	for (int i = 2; i < 1000; i++) {
-		std::string name = path + " (BeBox " + std::to_string(i) + ")";
+		std::string name = named(" (BeBox " + std::to_string(i) + ")");
 		if (lstat(name.c_str(), &st) != 0)
 			return name;
 	}
