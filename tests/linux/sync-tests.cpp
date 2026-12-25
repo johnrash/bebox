@@ -556,7 +556,9 @@ TestFolderAndFile(const std::string& work)
 					root.children.push_back(TextNode("a/b", "refused"));
 				Rewrite(share.image, root);
 				bool synced = shared.Sync(report, error);
+				std::string told = report + error;
 				bool again = failing && !shared.Sync(report, error);
+				std::string toldAgain = report + error;
 				std::set<std::string> names = List(share.folder);
 				bool temporaries = false;
 				for (const std::string& name : names)
@@ -594,6 +596,17 @@ TestFolderAndFile(const std::string& work)
 						Check(ReadText(x + "/new.txt") == "new on the host",
 							what + "the host's new file kept");
 				}
+				// the user is told of a copy made, once
+				bool copyMade = Exists(copy);
+				std::string copyName = Leaf(copy);
+				Check(!copyMade || told.find(copyName) != std::string::npos,
+					what + "the copy reported");
+				if (copyMade && host == kUnchanged && folderOnBeOS)
+					Check(told.find("host's version kept") != std::string::npos,
+						what + "reported as the host's version");
+				if (failing)
+					Check(toldAgain.find(copyName) == std::string::npos,
+						what + "not reported again when tried again");
 				size_t copies = 0;
 				for (const std::string& name : names)
 					copies += name.find("(BeBox") != std::string::npos;

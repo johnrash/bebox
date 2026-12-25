@@ -775,7 +775,8 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 	std::set<std::string> seen;
 	int copied = 0;
 	int deleted = 0;
-	std::vector<std::string> conflicts;
+	std::vector<std::string> conflicts;		// BeOS's version as a copy
+	std::vector<std::string> hostCopies;	// the host's version as a copy
 	// what could not be read from the volume or written to the folder
 	std::vector<std::string> failures;
 	size_t failureCount = 0;
@@ -883,6 +884,8 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 							unlink(temporary.c_str());
 						host = ConflictName(host, true);
 						hostExists = lstat(host.c_str(), &hostStat) == 0;
+						if (!hostExists)	// not one a sync made before
+							conflicts.push_back(Leaf(host));
 						if (hostExists && !S_ISDIR(hostStat.st_mode)) {
 							failed(host + " is not a folder on the host", 0);
 							continue;
@@ -1017,6 +1020,40 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 		&& rootRecord->second.attributesHash != HashAttributes(rootAttributes))
 		_WriteHostAttributes(fFolder, rootAttributes);
 
+	// the copies made, for the user: "changed on both sides, BeOS's
+	// version kept as "a (BeBox)" and 2 more; ..."
+	auto copiesText = [&]() {
+		auto list = [](const std::vector<std::string>& names) {
+			std::string text = "\"" + names[0] + "\"";
+			if (names.size() > 1)
+				text += " and " + std::to_string(names.size() - 1) + " more";
+			return text;
+		};
+		std::string text;
+		if (!conflicts.empty())
+			text = "changed on both sides, BeOS's version kept as "
+				+ list(conflicts);
+		if (!hostCopies.empty()) {
+			text += text.empty() ? "" : "; ";
+			text += "the host's version kept as " + list(hostCopies);
+		}
+		return text;
+	};
+	auto failedText = [&]() {
+		std::string text = "Not all of BeOS's changes to the shared folder "
+			+ fFolder + " could be made (" + failures[0];
+		if (failureCount > 1)
+			text += ", and " + std::to_string(failureCount - 1) + " more";
+		text += "). ";
+		std::string copies = copiesText();
+		if (!copies.empty()) {
+			copies[0] = (char)toupper((unsigned char)copies[0]);
+			text += copies + ". ";
+		}
+		return text + "The volume is kept; the sync is tried again at the "
+			"next power on.";
+	};
+
 	// a file written beside its place: there, or as a copy
 	auto place = [&](const Deferred& file, bool asCopy) {
 		std::string target = file.host;
@@ -1046,7 +1083,7 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 		for (const auto& item : setAside) {
 			std::string copy = ConflictName(item.second);
 			if (rename(item.first.c_str(), copy.c_str()) == 0)
-				conflicts.push_back(Leaf(copy));
+				hostCopies.push_back(Leaf(copy));
 		}
 		for (const Deferred& file : deferred)
 			place(file, true);
@@ -1057,12 +1094,7 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 		// take it for a conflict.
 		fRecords.assign(records.begin(), records.end());
 		_SaveSnapshot();
-		error = "Not all of BeOS's changes to the shared folder " + fFolder
-			+ " could be made (" + failures[0];
-		if (failureCount > 1)
-			error += ", and " + std::to_string(failureCount - 1) + " more";
-		error += "). The volume is kept; the sync is tried again at the "
-			"next power on.";
+		error = failedText();
 		return false;
 	}
 
@@ -1112,9 +1144,7 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 	if (failureCount > 0) {
 		// a file could not be put in place: it is a temporary file still
 		// (the volume is kept, the sync tried again)
-		error = "Not all of BeOS's changes to the shared folder " + fFolder
-			+ " could be made (" + failures[0] + "). The volume is kept; "
-			"the sync is tried again at the next power on.";
+		error = failedText();
 		fRecords.assign(records.begin(), records.end());
 		_SaveSnapshot();
 		return false;
@@ -1130,13 +1160,9 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 		report = "Shared folder \"" + Leaf(fFolder) + "\": "
 			+ std::to_string(copied) + " file(s) from BeOS, "
 			+ std::to_string(deleted) + " removed";
-		if (!conflicts.empty()) {
-			report += "; changed on both sides, BeOS's version kept as \""
-				+ conflicts[0] + "\"";
-			if (conflicts.size() > 1)
-				report += " and " + std::to_string(conflicts.size() - 1)
-					+ " more";
-		}
+		std::string copies = copiesText();
+		if (!copies.empty())
+			report += "; " + copies;
 		report += ".";
 	}
 	return true;
