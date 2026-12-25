@@ -36,7 +36,7 @@ CORE_SRCS := $(shell find $(CORE) -name '*.cpp')
 CORE_OBJS := $(patsubst $(ROOT)/%.cpp,$(OUT)/obj/%.o,$(CORE_SRCS))
 
 TESTS := ppc-exec cpu-unit-tests cpu-bench qcow2-tests device-tests bfs-tests \
-	bfs-fuzz \
+	bfs-fuzz sync-tests \
 	hobbit-tests
 PPC_BINS := $(OUT)/systest.bin $(OUT)/smptest.bin $(OUT)/bench.bin
 TEST_BINS := $(addprefix $(OUT)/,$(TESTS))
@@ -82,6 +82,8 @@ check: all
 	@mkdir -p $(OUT)/bfs-work
 	./$(OUT)/bfs-tests $(OUT)/bfs-work
 	./$(OUT)/bfs-fuzz
+	@mkdir -p $(OUT)/sync-work
+	./$(OUT)/sync-tests $(OUT)/sync-work
 	./$(OUT)/hobbit-tests
 
 clean:

@@ -586,13 +586,27 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 	std::vector<std::string> conflicts;
 	// what could not be read from the volume or written to the folder
 	std::vector<std::string> failures;
-	auto failed = [&failures](const std::string& what, int code) {
-		failures.push_back(code != 0 ? what + ": " + strerror(code) : what);
+	size_t failureCount = 0;
+	auto failed = [&failures, &failureCount](const std::string& what,
+			int code) {
+		// the first ones tell (a damaged volume may give millions)
+		if (failures.size() < 10)
+			failures.push_back(code != 0 ? what + ": " + strerror(code)
+				: what);
+		failureCount++;
 	};
 	std::vector<u8> buffer(1 << 20);
+	// A damaged volume may list a folder inside itself (a loop) or one
+	// inode under many names: each inode is taken once, folders no
+	// deeper than BeOS's paths allow, and no more data than the volume
+	// holds.
+	std::set<u64> inodes;
+	inodes.insert(reader.RootBlock());
+	const int kMaxDepth = 512;
+	u64 dataLeft = volume.Size();
 
-	std::function<void(u64, const std::string&)> walk
-		= [&](u64 directory, const std::string& relative) {
+	std::function<void(u64, const std::string&, int)> walk
+		= [&](u64 directory, const std::string& relative, int depth) {
 		BfsReader::RawEntries entries;
 		if (!reader.ListBlock(directory, entries)) {
 			failed("cannot read the directory " + (relative.empty() ? "/"
@@ -612,10 +626,22 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 			std::string host = fFolder + childRelative;
 			BfsReader::Stat stat;
 			std::vector<BfsAttribute> attributes;
+			if (!inodes.insert(item.second).second) {
+				failed(childRelative + " on the volume is also somewhere "
+					"else (a damaged volume)", 0);
+				continue;
+			}
 			if (!reader.StatInode(item.second, stat)) {
 				failed("cannot read " + childRelative + " on the volume", 0);
 				continue;
 			}
+			if (stat.directory ? depth >= kMaxDepth : stat.size > dataLeft) {
+				failed("cannot read " + childRelative + " on the volume "
+					"(damaged)", 0);
+				continue;
+			}
+			if (!stat.directory)
+				dataLeft -= stat.size;
 			reader.ReadAttributes(item.second, attributes);
 			u64 hash = HashAttributes(attributes);
 			seen.insert(childRelative);
@@ -641,7 +667,7 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 				Record& done = records[childRelative];
 				done.directory = true;
 				done.attributesHash = hash;
-				walk(item.second, childRelative);
+				walk(item.second, childRelative, depth + 1);
 				// Tracker gives every volume a trash: leave it out while it
 				// is empty
 				if (!hostExists && (childRelative == "/home"
@@ -728,7 +754,9 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 			done.attributesHash = hash;
 		}
 	};
-	walk(reader.RootBlock(), "");
+	walk(reader.RootBlock(), "", 0);
+	if (reader.ReadLimitReached())
+		failed("the volume is damaged (reading it does not end)", 0);
 
 	// the folder's own attributes (Tracker's window state, for one)
 	std::vector<BfsAttribute> rootAttributes;
@@ -748,9 +776,8 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 		_SaveSnapshot();
 		error = "Not all of BeOS's changes to the shared folder " + fFolder
 			+ " could be made (" + failures[0];
-		if (failures.size() > 1)
-			error += ", and " + std::to_string(failures.size() - 1)
-				+ " more";
+		if (failureCount > 1)
+			error += ", and " + std::to_string(failureCount - 1) + " more";
 		error += "). The volume is kept; the sync is tried again at the "
 			"next power on.";
 		return false;
