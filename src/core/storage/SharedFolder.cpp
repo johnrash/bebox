@@ -341,6 +341,10 @@ std::vector<BfsAttribute>
 SharedFolder::_HostAttributes(const std::string& path)
 {
 	std::vector<BfsAttribute> attributes;
+	struct stat st;
+	if (path != fFolder
+		&& (lstat(path.c_str(), &st) != 0 || S_ISLNK(st.st_mode)))
+		return attributes;
 	if (fAttributes == nullptr || !fAttributes->Read(path, attributes))
 		return std::vector<BfsAttribute>();
 	if (HostIsLittleEndian()) {
@@ -356,6 +360,13 @@ SharedFolder::_WriteHostAttributes(const std::string& path,
 	std::vector<BfsAttribute> attributes)
 {
 	if (fAttributes == nullptr || attributes.empty())
+		return;
+	// never through a link the host has put in place of a file or a folder
+	// (the attribute calls follow links); the shared folder itself may be
+	// one
+	struct stat st;
+	if (path != fFolder
+		&& (lstat(path.c_str(), &st) != 0 || S_ISLNK(st.st_mode)))
 		return;
 	if (HostIsLittleEndian()) {
 		for (BfsAttribute& attribute : attributes)

@@ -22,10 +22,12 @@
 #include <fstream>
 #include <climits>
 #include <functional>
+#include <map>
 #include <pthread.h>
 #include <set>
 #include <string>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <vector>
 
@@ -753,6 +755,94 @@ TestDeepFolders(const std::string& work)
 		"deep: 520 host folders shared but the deepest (" + report + error
 		+ ")");
 }
+
+// Attributes as Haiku keeps them: on the node a path leads to, links
+// followed (BNode(path)).
+class LinkFollowingAttributes : public HostAttributes {
+public:
+	virtual bool Read(const std::string& path,
+		std::vector<BfsAttribute>& attributes)
+	{
+		attributes = store[Real(path)];
+		return true;
+	}
+
+	virtual bool Write(const std::string& path,
+		const std::vector<BfsAttribute>& attributes)
+	{
+		store[Real(path)] = attributes;
+		return true;
+	}
+
+	static std::string Real(const std::string& path)
+	{
+		char* real = realpath(path.c_str(), nullptr);
+		std::string result = real != nullptr ? real : path;
+		free(real);
+		return result;
+	}
+
+	std::map<std::string, std::vector<BfsAttribute> > store;
+};
+
+
+// BeOS changed only a file's attributes, and the host has put a link in
+// the file's place: nothing is written at the link's target. A shared
+// folder that is itself a link still gets its attributes.
+void
+TestAttributesThroughLink(const std::string& work)
+{
+	Share share(work, "attributes");
+	mkdir(share.Outside().c_str(), 0755);
+	const std::string target = share.Outside() + "/target.txt";
+	WriteText(target, "text");
+	WriteText(share.folder + "/a.txt", "text");
+	// the shared folder is reached through a link
+	std::string linked = work + "/attributes-link";
+	unlink(linked.c_str());
+	symlink(LinkFollowingAttributes::Real(share.folder).c_str(),
+		linked.c_str());
+
+	LinkFollowingAttributes attributes;
+	BfsAttribute type = { "BEOS:TYPE", 0x4d494d53,
+		std::vector<u8>({ 't', 'e', 'x', 't', '/', 'p', 0 }) };
+	attributes.store[LinkFollowingAttributes::Real(share.folder + "/a.txt")]
+		.push_back(type);
+	attributes.store[LinkFollowingAttributes::Real(share.folder)]
+		.push_back(type);
+	SharedFolder shared(linked, share.image, &attributes);
+	std::string report, error;
+	bool prepared = shared.Prepare(report, error);
+	Check(prepared, "attributes: shared (" + error + ")");
+	attributes.store.clear();
+	unlink((share.folder + "/a.txt").c_str());
+	symlink(LinkFollowingAttributes::Real(target).c_str(),
+		(share.folder + "/a.txt").c_str());
+
+	// The volume as it was, but BeOS changed the attributes of a.txt and
+	// of the folder (as if: the snapshot has other ones).
+	std::string snapshot = ReadText(share.image + ".snapshot");
+	std::string changed;
+	size_t position = 0;
+	while (position < snapshot.size()) {
+		size_t end = snapshot.find('\n', position);
+		if (end == std::string::npos)
+			end = snapshot.size();
+		std::string line = snapshot.substr(position, end - position);
+		position = end + 1;
+		if (line.compare(0, 3, "D\t\t") == 0
+			|| line.compare(0, 9, "F\t/a.txt\t") == 0)
+			line = line.substr(0, line.rfind('\t')) + "\t1";
+		changed += line + "\n";
+	}
+	WriteText(share.image + ".snapshot", changed);
+	bool synced = shared.Sync(report, error);
+	Check(synced, "attributes: synced (" + report + error + ")");
+	Check(attributes.store[LinkFollowingAttributes::Real(target)].empty(),
+		"attributes: nothing written at the link's target");
+	Check(!attributes.store[LinkFollowingAttributes::Real(share.folder)]
+		.empty(), "attributes: the linked shared folder got its own");
+}
 }	// namespace
 
 
@@ -776,6 +866,7 @@ main(int argc, char** argv)
 		{ "replace", TestFolderAndFile },
 		{ "flush", TestFlush },
 		{ "deep", TestDeepFolders },
+		{ "attributes", TestAttributesThroughLink },
 	};
 	for (const auto& test : tests) {
 		if (only.empty() || only == test.name)
