@@ -532,14 +532,18 @@ TestSharedFolderTemporary(const std::string& work)
 		"temporary: the host's notes.bebox-sync kept");
 	int files = 0;
 	if (DIR* dir = opendir(folder.c_str())) {
-		while (struct dirent* entry = readdir(dir))
-			files += entry->d_name[0] != '.';
+		while (struct dirent* entry = readdir(dir)) {
+			files += strcmp(entry->d_name, ".") != 0
+				&& strcmp(entry->d_name, "..") != 0;
+		}
 		closedir(dir);
 	}
 	Check(files == 2, "temporary: no temporary file left");
 
-	// left behind by an interrupted sync: not on the next volume
-	WriteText(folder + "/notes.bebox-sync.a1B2c3", "half written");
+	// left behind by an interrupted sync: not on the next volume; 1.3's
+	// shape can be a user's file name, so that is shared
+	WriteText(folder + "/.bebox-sync-0a1b2c3d", "half written");
+	WriteText(folder + "/notes.bebox-sync.a1B2c3", "1.3's, or a user's");
 	SharedFolder next(folder, image);
 	Check(next.Prepare(report, error), "temporary: next volume built");
 	std::unique_ptr<DiskImage> disk = DiskImage::Open(image, true, error);
@@ -551,9 +555,12 @@ TestSharedFolderTemporary(const std::string& work)
 	bool listed = !volumes.empty() && reader.Mount(volumes[0])
 		&& reader.ListBlock(reader.RootBlock(), entries);
 	bool leftOver = false;
-	for (const auto& entry : entries)
-		leftOver |= entry.first == "notes.bebox-sync.a1B2c3";
-	Check(listed && entries.size() == 2 && !leftOver,
+	bool older = false;
+	for (const auto& entry : entries) {
+		leftOver |= entry.first == ".bebox-sync-0a1b2c3d";
+		older |= entry.first == "notes.bebox-sync.a1B2c3";
+	}
+	Check(listed && entries.size() == 3 && !leftOver && older,
 		"temporary: a left over temporary file is not shared");
 }
 

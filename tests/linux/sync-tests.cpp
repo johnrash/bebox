@@ -21,6 +21,7 @@
 #include <dirent.h>
 #include <fstream>
 #include <functional>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -317,6 +318,88 @@ TestSnapshotCut(const std::string& work)
 		}
 	}
 }
+
+// Synced files get the mode BeOS gave them less the host's umask, as
+// files the host creates do.
+void
+TestPermissions(const std::string& work)
+{
+	for (mode_t mask : { (mode_t)022, (mode_t)077 }) {
+		auto octal = [](int value) {
+			char text[16];
+			snprintf(text, sizeof(text), "0%o", value);
+			return std::string(text);
+		};
+		std::string what = "permissions (umask " + octal(mask) + "): ";
+		Share share(work, "permissions");
+		SharedFolder shared(share.folder, share.image);
+		std::string report, error;
+		shared.Prepare(report, error);
+		BfsWriter::Node root = FolderNode("permissions");
+		root.children.push_back(TextNode("m666", "a", 0666));
+		root.children.push_back(TextNode("m777", "b", 0777));
+		root.children.push_back(TextNode("m400", "c", 0400));
+		Rewrite(share.image, root);
+		mode_t old = umask(mask);
+		bool synced = shared.Sync(report, error);
+		umask(old);
+		auto mode = [&](const char* name) {
+			struct stat st;
+			return stat((share.folder + "/" + name).c_str(), &st) == 0
+				? (int)(st.st_mode & 07777) : -1;
+		};
+		Check(synced && mode("m666") == (0666 & ~mask)
+			&& mode("m777") == (0777 & ~mask)
+			&& mode("m400") == (0600 & ~mask), what + "0666 -> "
+			+ octal(mode("m666")) + ", 0777 -> " + octal(mode("m777"))
+			+ ", 0400 -> " + octal(mode("m400")));
+	}
+}
+
+
+// Any name BeOS can have syncs (the temporary file's name is short), and
+// only the exact shape of a temporary file is kept from BeOS.
+void
+TestNames(const std::string& work)
+{
+	Share share(work, "names");
+	WriteText(share.folder + "/notes.bebox-sync.backup", "a user's file");
+	mkdir((share.folder + "/x.bebox-sync.abcdef").c_str(), 0755);
+	WriteText(share.folder + "/x.bebox-sync.abcdef/inside.txt", "inside");
+	WriteText(share.folder + "/.bebox-sync-0123abcd", "left over");
+	mkdir((share.folder + "/.bebox-sync-89abcdef").c_str(), 0755);
+	SharedFolder shared(share.folder, share.image);
+	std::string report, error;
+	Check(shared.Prepare(report, error), "names: folder shared");
+	std::vector<BfsReader::Entry> entries;
+	BfsReader::ListFromImage(share.image, "/", entries, error);
+	std::set<std::string> names;
+	for (const auto& entry : entries)
+		names.insert(entry.name);
+	Check(names.count("notes.bebox-sync.backup") == 1
+		&& names.count("x.bebox-sync.abcdef") == 1
+		&& names.count(".bebox-sync-89abcdef") == 1
+		&& names.count(".bebox-sync-0123abcd") == 0,
+		"names: only a left over temporary file is not shared");
+	std::vector<u8> inside;
+	Check(BfsReader::ExtractFromImage(share.image,
+		"/x.bebox-sync.abcdef/inside.txt", inside, error)
+		&& inside.size() == 6, "names: the folder's file shared");
+
+	BfsWriter::Node root = FolderNode("names");
+	for (int length : { 237, 238, 244, 245, 255 })
+		root.children.push_back(TextNode(std::string(length, 'n'),
+			std::to_string(length)));
+	Rewrite(share.image, root);
+	bool synced = shared.Sync(report, error);
+	bool all = true;
+	for (int length : { 237, 238, 244, 245, 255 }) {
+		all = all && ReadText(share.folder + "/" + std::string(length, 'n'))
+			== std::to_string(length);
+	}
+	Check(synced && all, "names: names of 237 to 255 bytes synced ("
+		+ error + ")");
+}
 }	// namespace
 
 
@@ -334,6 +417,8 @@ main(int argc, char** argv)
 		{ "loop", TestFolderLoop },
 		{ "link", TestDeleteThroughLink },
 		{ "snapshot", TestSnapshotCut },
+		{ "permissions", TestPermissions },
+		{ "names", TestNames },
 	};
 	for (const auto& test : tests) {
 		if (only.empty() || only == test.name)

@@ -15,12 +15,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
+#include <ctime>
 #include <memory>
 #include <set>
 #include <unordered_map>
@@ -117,18 +119,52 @@ Leaf(const std::string& path)
 }
 
 
-// Files being synced back: NAME.bebox-sync.XXXXXX (mkstemp). One an
-// interrupted sync left behind is not shared with BeOS.
-const char* const kTemporarySuffix = ".bebox-sync.";
+// Files being synced back: ".bebox-sync-" and 8 hexadecimal digits, in
+// the target's folder, renamed over the target when complete. Short, so
+// that any name BeOS can have can be synced; one an interrupted sync
+// left behind is not shared with BeOS (only that exact shape, and only
+// files). 1.3 named them NAME.bebox-sync.XXXXXX: as a user's file can be
+// named like that, those are shared.
+const char kTemporaryPrefix[] = ".bebox-sync-";
+const size_t kTemporaryLength = sizeof(kTemporaryPrefix) - 1 + 8;
 
 
 bool
 IsSyncTemporary(const std::string& name)
 {
-	size_t length = strlen(kTemporarySuffix);
-	return name.size() > length + 6
-		&& name.compare(name.size() - 6 - length, length, kTemporarySuffix)
-			== 0;
+	if (name.size() != kTemporaryLength
+		|| name.compare(0, sizeof(kTemporaryPrefix) - 1, kTemporaryPrefix)
+			!= 0)
+		return false;
+	for (size_t i = sizeof(kTemporaryPrefix) - 1; i < name.size(); i++) {
+		if (!isdigit((unsigned char)name[i])
+			&& (name[i] < 'a' || name[i] > 'f'))
+			return false;
+	}
+	return true;
+}
+
+
+// A new file of its own in 'folder' (never one of the host's, nor through
+// a link), created with 'mode' less the umask, as open() does.
+int
+CreateTemporary(const std::string& folder, mode_t mode, std::string& path)
+{
+	// unique by O_EXCL; the number only makes a clash unlikely
+	static u32 sCounter = (u32)getpid() * 2654435761u ^ (u32)time(nullptr);
+	for (int attempt = 0; attempt < 100; attempt++) {
+		char name[32];
+		sCounter = sCounter * 1664525u + 1013904223u;
+		snprintf(name, sizeof(name), "%s%08x", kTemporaryPrefix,
+			(unsigned)sCounter);
+		path = folder + "/" + name;
+		int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+			mode);
+		if (fd >= 0 || errno != EEXIST)
+			return fd;
+	}
+	errno = EEXIST;
+	return -1;
 }
 
 
@@ -291,8 +327,7 @@ SharedFolder::_ScanFolder(const std::string& relative, BfsWriter::Node& node,
 	std::vector<std::string> names;
 	while (struct dirent* entry = readdir(dir)) {
 		std::string name = entry->d_name;
-		if (name != "." && name != ".." && name.size() <= 255
-			&& !IsSyncTemporary(name))
+		if (name != "." && name != ".." && name.size() <= 255)
 			names.push_back(name);
 	}
 	closedir(dir);
@@ -317,7 +352,7 @@ SharedFolder::_ScanFolder(const std::string& relative, BfsWriter::Node& node,
 			child.attributes = _HostAttributes(full);
 			if (!_ScanFolder(childRelative, child, bytes, error))
 				return false;
-		} else if (S_ISREG(st.st_mode)) {
+		} else if (S_ISREG(st.st_mode) && !IsSyncTemporary(name)) {
 			child.size = (u64)st.st_size;
 			record.hostSize = child.size;
 			child.attributes = _HostAttributes(full);
@@ -766,15 +801,15 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 				// changed on both sides: the host keeps its version
 				target = ConflictName(host);
 			}
-			// a new file of its own beside the target (never one of the
-			// host's), renamed over the target when complete
-			std::string temporary = target + kTemporarySuffix + "XXXXXX";
-			int fd = mkstemp(&temporary[0]);
+			// a new file of its own beside the target, renamed over the
+			// target when complete
+			std::string temporary;
+			int fd = CreateTemporary(target.substr(0, target.rfind('/')),
+				(stat.mode & 0777) | 0600, temporary);
 			if (fd < 0) {
 				failed(target, errno);
 				continue;
 			}
-			fchmod(fd, (stat.mode & 0777) | 0600);
 			bool readOk = true;
 			int writeError = 0;
 			for (u64 offset = 0; offset < stat.size; ) {
