@@ -254,6 +254,69 @@ TestDeleteThroughLink(const std::string& work)
 		&& ReadText(share.Outside() + "/sub/deeper/g.txt") == "precious too",
 		"link: nothing deleted at the link's target");
 }
+
+// A snapshot cut off (version 2: its end line; version 1, written by 1.2
+// and 1.3: as far as it shows) is refused, and both files are kept; a
+// whole version 1 snapshot (an upgrade) still syncs.
+void
+TestSnapshotCut(const std::string& work)
+{
+	struct Case {
+		const char* name;
+		std::function<std::string(const std::string&)> change;
+		bool syncs;
+	} cases[] = {
+		{ "whole", [](const std::string& text) { return text; }, true },
+		{ "header only", [](const std::string& text) {
+			return text.substr(0, text.find('\n') + 1); }, false },
+		{ "no end line", [](const std::string& text) {
+			return text.substr(0, text.rfind("end\t")); }, false },
+		{ "wrong count", [](const std::string& text) {
+			return text.substr(0, text.rfind("end\t")) + "end\t2\n"; },
+			false },
+		{ "cut in a line", [](const std::string& text) {
+			return text.substr(0, text.size() - 12); }, false },
+		{ "version 1", [](const std::string& text) {
+			std::string old = text.substr(0, text.rfind("end\t"));
+			old[20] = '1';
+			return old; }, true },
+		{ "version 1 header only", [](const std::string& text) {
+			std::string old = text.substr(0, text.find('\n') + 1);
+			old[20] = '1';
+			return old; }, false },
+	};
+	for (const Case& test : cases) {
+		std::string what = std::string("snapshot ") + test.name + ": ";
+		Share share(work, "snapshot");
+		WriteText(share.folder + "/a.txt", "a");
+		WriteText(share.folder + "/b.txt", "b");
+		std::string report, error;
+		{
+			SharedFolder shared(share.folder, share.image);
+			shared.Prepare(report, error);
+		}
+		// BeOS edited a.txt and deleted b.txt
+		BfsWriter::Node root = FolderNode("snapshot");
+		root.children.push_back(TextNode("a.txt", "edited in BeOS"));
+		Rewrite(share.image, root);
+		std::string text = ReadText(share.image + ".snapshot");
+		WriteText(share.image + ".snapshot", test.change(text));
+		SharedFolder shared(share.folder, share.image);
+		bool prepared = shared.Prepare(report, error);
+		if (test.syncs) {
+			Check(prepared && ReadText(share.folder + "/a.txt")
+				== "edited in BeOS" && !Exists(share.folder + "/b.txt")
+				&& !Exists(share.folder + "/a.txt (BeBox)"),
+				what + "synced (" + report + error + ")");
+		} else {
+			Check(!prepared && ReadText(share.folder + "/a.txt") == "a"
+				&& Exists(share.folder + "/b.txt"), what + "refused ("
+				+ error.substr(0, 60) + "...)");
+			Check(Exists(share.image) && ReadText(share.image + ".snapshot")
+				== test.change(text), what + "volume and snapshot kept");
+		}
+	}
+}
 }	// namespace
 
 
@@ -270,6 +333,7 @@ main(int argc, char** argv)
 	} tests[] = {
 		{ "loop", TestFolderLoop },
 		{ "link", TestDeleteThroughLink },
+		{ "snapshot", TestSnapshotCut },
 	};
 	for (const auto& test : tests) {
 		if (only.empty() || only == test.name)

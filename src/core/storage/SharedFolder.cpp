@@ -444,7 +444,9 @@ SharedFolder::_SaveSnapshot()
 	FILE* file = fopen(temporary.c_str(), "w");
 	if (file == nullptr)
 		return false;
-	fprintf(file, "BeBox shared folder 1\t%s\n", Escape(fFolder).c_str());
+	// version 2: an end line with the number of records (a cut off
+	// snapshot is not mistaken for a whole one)
+	fprintf(file, "BeBox shared folder 2\t%s\n", Escape(fFolder).c_str());
 	for (const auto& item : fRecords) {
 		const Record& record = item.second;
 		fprintf(file, "%c\t%s\t%llu\t%lld\t%lld\t%llu\t%llu\n",
@@ -454,6 +456,7 @@ SharedFolder::_SaveSnapshot()
 			(unsigned long long)record.bfsSize,
 			(unsigned long long)record.attributesHash);
 	}
+	fprintf(file, "end\t%zu\n", fRecords.size());
 	// on the disk before it replaces the old one (a host crash leaves
 	// one or the other, not an empty file)
 	bool ok = fflush(file) == 0 && !ferror(file) && fsync(fileno(file)) == 0;
@@ -479,18 +482,36 @@ SharedFolder::_LoadSnapshot()
 	size_t got;
 	while ((got = fread(buffer, 1, sizeof(buffer), file)) > 0)
 		text.append(buffer, got);
+	bool readError = ferror(file) != 0;
 	fclose(file);
+	// Version 2 ends with "end\tCOUNT". Version 1 (1.2, 1.3) has no end
+	// line: whole as far as it can tell, every line complete and the
+	// folder's own record there.
+	int version = text.compare(0, 22, "BeBox shared folder 2\t") == 0 ? 2
+		: text.compare(0, 22, "BeBox shared folder 1\t") == 0 ? 1 : 0;
 	size_t position = text.find('\n');
-	if (text.compare(0, 22, "BeBox shared folder 1\t") != 0
-		|| position == std::string::npos)
+	if (readError || version == 0 || position == std::string::npos
+		|| text.back() != '\n')
 		return false;
-	// the folder the volume was made from (the setting may have changed)
 	fSnapshotFolder = Unescape(text.substr(22, position - 22));
 	position++;
+	bool ended = false;
+	bool root = false;
+	bool bad = false;
+	auto number = [](const std::string& field, u64& value) {
+		char* end = nullptr;
+		errno = 0;
+		value = strtoull(field.c_str(), &end, 10);
+		return !field.empty() && errno == 0 && *end == '\0';
+	};
+	auto signedNumber = [](const std::string& field, s64& value) {
+		char* end = nullptr;
+		errno = 0;
+		value = strtoll(field.c_str(), &end, 10);
+		return !field.empty() && errno == 0 && *end == '\0';
+	};
 	while (position < text.size()) {
 		size_t end = text.find('\n', position);
-		if (end == std::string::npos)
-			end = text.size();
 		std::string line = text.substr(position, end - position);
 		position = end + 1;
 		std::vector<std::string> fields;
@@ -503,19 +524,51 @@ SharedFolder::_LoadSnapshot()
 				break;
 			start = tab + 1;
 		}
-		if (fields.size() != 7)
-			continue;
+		u64 count;
+		if (version == 2 && fields.size() == 2 && fields[0] == "end") {
+			ended = number(fields[1], count) && count == fRecords.size()
+				&& position == text.size();
+			break;
+		}
 		Record record;
+		if (fields.size() != 7 || (fields[0] != "D" && fields[0] != "F")
+			|| !number(fields[2], record.hostSize)
+			|| !signedNumber(fields[3], record.hostModified)
+			|| !signedNumber(fields[4], record.bfsModified)
+			|| !number(fields[5], record.bfsSize)
+			|| !number(fields[6], record.attributesHash)) {
+			bad = true;
+			break;
+		}
 		record.directory = fields[0] == "D";
-		record.hostSize = strtoull(fields[2].c_str(), nullptr, 10);
-		record.hostModified = strtoll(fields[3].c_str(), nullptr, 10);
-		record.bfsModified = strtoll(fields[4].c_str(), nullptr, 10);
-		record.bfsSize = strtoull(fields[5].c_str(), nullptr, 10);
-		record.attributesHash = strtoull(fields[6].c_str(), nullptr, 10);
-		fRecords.push_back(std::make_pair(Unescape(fields[1]), record));
+		std::string name = Unescape(fields[1]);
+		root = root || (name.empty() && record.directory);
+		fRecords.push_back(std::make_pair(name, record));
+	}
+	bool whole = !bad && (version == 2 ? ended : root);
+	if (!whole) {
+		fRecords.clear();
+		return false;
 	}
 	return true;
 }
+
+
+namespace {
+
+std::string
+UnreadableSnapshot(const std::string& folder, const std::string& image)
+{
+	return "The record of the shared folder " + folder + " (" + image
+		+ ".snapshot) cannot be read, so the changes BeOS made on its "
+		"volume (" + image + ") cannot be copied to the folder. Both files "
+		"are kept and the folder is not shared this time. To get the "
+		"changes, copy them from the volume (bebox-img ls and bebox-img "
+		"extract read it). To share the folder again and drop the changes "
+		"not yet copied, delete " + image + ".snapshot.";
+}
+
+}	// namespace
 
 
 bool
@@ -530,14 +583,7 @@ SharedFolder::Prepare(std::string& report, std::string& error)
 			// Without the snapshot the volume cannot be synced, and a new
 			// one would replace BeOS's changes on it: both are kept, and
 			// the folder is not shared until the user decides.
-			error = "The record of the shared folder " + fFolder + " ("
-				+ fImage + ".snapshot) cannot be read, so the changes BeOS "
-				"made on its volume (" + fImage + ") cannot be copied to the "
-				"folder. Both files are kept and the folder is not shared "
-				"this time. To get the changes, copy them from the volume "
-				"(bebox-img ls and bebox-img extract read it). To share the "
-				"folder again and drop the changes not yet copied, delete "
-				+ fImage + ".snapshot.";
+			error = UnreadableSnapshot(fFolder, fImage);
 			return false;
 		}
 		std::string syncReport;
@@ -563,7 +609,10 @@ SharedFolder::Sync(std::string& report, std::string& error)
 {
 	report.clear();
 	if (!_LoadSnapshot()) {
-		error = "no snapshot of the shared folder " + fFolder;
+		struct stat st;
+		error = stat((fImage + ".snapshot").c_str(), &st) == 0
+			? UnreadableSnapshot(fFolder, fImage)
+			: "no snapshot of the shared folder " + fFolder;
 		return false;
 	}
 	std::unique_ptr<DiskImage> image = DiskImage::Open(fImage, true, error);
