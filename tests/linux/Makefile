@@ -81,7 +81,8 @@ check: all
 	./$(OUT)/device-tests
 	@mkdir -p $(OUT)/bfs-work
 	./$(OUT)/bfs-tests $(OUT)/bfs-work
-	./$(OUT)/bfs-fuzz
+	@mkdir -p $(OUT)/fuzz-work
+	./$(OUT)/bfs-fuzz 3000 0xbeb0c5 $(OUT)/fuzz-work 300
 	@mkdir -p $(OUT)/sync-work
 	./$(OUT)/sync-tests $(OUT)/sync-work
 	./$(OUT)/hobbit-tests
