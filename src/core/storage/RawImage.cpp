@@ -4,13 +4,43 @@
  */
 #include "DiskImage.h"
 
+#include "../Log.h"
+
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef __HAIKU__
+#include <Errors.h>
+#endif
+
 namespace bebox {
+
+bool
+FlushToDisk(int fd, const std::string& path)
+{
+	if (fsync(fd) == 0)
+		return true;
+	int error = errno;
+	bool unsupported = error == EINVAL || error == ENOTSUP
+		|| error == EOPNOTSUPP;
+#ifdef __HAIKU__
+	unsupported = unsupported || error == B_UNSUPPORTED;
+#endif
+	if (!unsupported)
+		return false;
+	static std::atomic<bool> sLogged(false);
+	if (!sLogged.exchange(true)) {
+		BB_LOG(kLogStorage, kLogInfo, "%s: its file system cannot flush "
+			"files to the disk (%s); writes are left to the host",
+			path.c_str(), strerror(error));
+	}
+	return true;
+}
+
 
 RawImage::~RawImage()
 {
@@ -120,7 +150,7 @@ RawImage::Write(u64 offset, const void* buffer, size_t length)
 bool
 RawImage::Flush()
 {
-	return fsync(fFd) == 0;
+	return FlushToDisk(fFd, fPath);
 }
 
 

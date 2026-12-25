@@ -34,6 +34,10 @@ public:
 									bool readOnly, std::string& error);
 };
 
+// fsync: true when the file's writes are on the disk, also when its file
+// system has nothing to flush them to (no fsync: logged once).
+bool FlushToDisk(int fd, const std::string& path);
+
 class RawImage : public DiskImage {
 public:
 								~RawImage();
