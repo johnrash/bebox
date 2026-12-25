@@ -267,7 +267,7 @@ TestDeleteThroughLink(const std::string& work)
 }
 
 // A snapshot cut off (version 2: its end line; version 1, written by 1.2
-// and 1.3: as far as it shows) is refused, and both files are kept; a
+// and 1.3: as far as it shows) or without the root's record is refused, and both files are kept; a
 // whole version 1 snapshot (an upgrade) still syncs.
 void
 TestSnapshotCut(const std::string& work)
@@ -287,6 +287,18 @@ TestSnapshotCut(const std::string& work)
 			false },
 		{ "cut in a line", [](const std::string& text) {
 			return text.substr(0, text.size() - 12); }, false },
+		{ "no records", [](const std::string& text) {
+			return text.substr(0, text.find('\n') + 1) + "end\t0\n"; },
+			false },
+		{ "no root record", [](const std::string& text) {
+			// the root's line out, the count to match
+			size_t root = text.find("\nD\t\t") + 1;
+			std::string rest = text.substr(0, root)
+				+ text.substr(text.find('\n', root) + 1);
+			size_t end = rest.rfind("end\t");
+			u64 count = strtoull(rest.c_str() + end + 4, nullptr, 10);
+			return rest.substr(0, end) + "end\t" + std::to_string(count - 1)
+				+ "\n"; }, false },
 		{ "version 1", [](const std::string& text) {
 			std::string old = text.substr(0, text.rfind("end\t"));
 			old[20] = '1';

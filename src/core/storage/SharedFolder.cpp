@@ -600,7 +600,8 @@ SharedFolder::_LoadSnapshot()
 		root = root || (name.empty() && record.directory);
 		fRecords.push_back(std::make_pair(name, record));
 	}
-	bool whole = !bad && (version == 2 ? ended : root);
+	// every snapshot has the root's record (the writer puts it first)
+	bool whole = !bad && root && (version == 1 || ended);
 	if (!whole) {
 		fRecords.clear();
 		return false;
