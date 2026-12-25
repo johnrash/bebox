@@ -60,6 +60,10 @@ public:
 	static	void				SwapAttribute(u32 type,
 									std::vector<u8>& data);
 
+	// Puts what a sync wrote on the host's disk before the volume, the
+	// other copy, is deleted (sync(); tests count the calls).
+	static	void				(*sFlushHost)();
+
 private:
 	struct Record {
 		bool directory = false;

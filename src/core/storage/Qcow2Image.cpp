@@ -820,7 +820,7 @@ Qcow2Image::Write(u64 offset, const void* buffer, size_t length)
 bool
 Qcow2Image::Flush()
 {
-	return fReadOnly || fsync(fFd) == 0;
+	return fReadOnly || FlushToDisk(fFd, fPath);
 }
 
 

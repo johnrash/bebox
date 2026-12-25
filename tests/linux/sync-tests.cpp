@@ -358,9 +358,9 @@ TestPermissions(const std::string& work)
 			return stat((share.folder + "/" + name).c_str(), &st) == 0
 				? (int)(st.st_mode & 07777) : -1;
 		};
-		Check(synced && mode("m666") == (0666 & ~mask)
-			&& mode("m777") == (0777 & ~mask)
-			&& mode("m400") == (0600 & ~mask), what + "0666 -> "
+		Check(synced && mode("m666") == (int)(0666 & ~mask)
+			&& mode("m777") == (int)(0777 & ~mask)
+			&& mode("m400") == (int)(0600 & ~mask), what + "0666 -> "
 			+ octal(mode("m666")) + ", 0777 -> " + octal(mode("m777"))
 			+ ", 0400 -> " + octal(mode("m400")));
 	}
@@ -592,6 +592,50 @@ TestFolderAndFile(const std::string& work)
 		}
 	}
 }
+
+int sFlushes = 0;
+
+
+void
+CountFlush()
+{
+	sFlushes++;
+}
+
+
+// The host's disk has what a sync wrote before the volume is deleted; a
+// file system without fsync is not a write error.
+void
+TestFlush(const std::string& work)
+{
+	void (*original)() = SharedFolder::sFlushHost;
+	SharedFolder::sFlushHost = CountFlush;
+	for (bool changes : { true, false }) {
+		Share share(work, "flush");
+		WriteText(share.folder + "/a.txt", "a");
+		SharedFolder shared(share.folder, share.image);
+		std::string report, error;
+		shared.Prepare(report, error);
+		BfsWriter::Node root = FolderNode("flush");
+		root.children.push_back(TextNode("a.txt", changes ? "edited" : "a"));
+		if (changes)
+			Rewrite(share.image, root);
+		sFlushes = 0;
+		bool synced = shared.Sync(report, error);
+		Check(synced && sFlushes == (changes ? 1 : 0) && !Exists(share.image),
+			std::string("flush: ") + (changes ? "changes" : "no changes")
+				+ ", " + std::to_string(sFlushes) + " flush(es) before the "
+				"volume is deleted");
+	}
+	SharedFolder::sFlushHost = original;
+
+	int pipeEnds[2];
+	Check(pipe(pipeEnds) == 0 && FlushToDisk(pipeEnds[1], "a pipe"),
+		"flush: nothing to flush to (EINVAL) is no error");
+	close(pipeEnds[0]);
+	close(pipeEnds[1]);
+	Check(!FlushToDisk(pipeEnds[1], "closed"), "flush: a real error is one");
+}
 }	// namespace
 
 
@@ -613,6 +657,7 @@ main(int argc, char** argv)
 		{ "names", TestNames },
 		{ "conflict", TestLongConflict },
 		{ "replace", TestFolderAndFile },
+		{ "flush", TestFlush },
 	};
 	for (const auto& test : tests) {
 		if (only.empty() || only == test.name)

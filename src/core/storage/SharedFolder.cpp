@@ -29,6 +29,8 @@
 
 namespace bebox {
 
+void (*SharedFolder::sFlushHost)() = ::sync;
+
 namespace {
 
 constexpr u32
@@ -511,7 +513,8 @@ SharedFolder::_SaveSnapshot()
 	fprintf(file, "end\t%zu\n", fRecords.size());
 	// on the disk before it replaces the old one (a host crash leaves
 	// one or the other, not an empty file)
-	bool ok = fflush(file) == 0 && !ferror(file) && fsync(fileno(file)) == 0;
+	bool ok = fflush(file) == 0 && !ferror(file)
+		&& FlushToDisk(fileno(file), temporary);
 	ok = fclose(file) == 0 && ok;
 	if (!ok || rename(temporary.c_str(), path.c_str()) != 0) {
 		unlink(temporary.c_str());
@@ -1052,6 +1055,12 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 		_SaveSnapshot();
 		return false;
 	}
+
+	// The volume is deleted next: what came from it, and the deletions,
+	// on the host's disk first (else a host crash could lose BeOS's
+	// changes from both places).
+	if (copied > 0 || deleted > 0)
+		sFlushHost();
 
 	if (copied > 0 || deleted > 0 || !conflicts.empty()) {
 		report = "Shared folder \"" + Leaf(fFolder) + "\": "
