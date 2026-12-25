@@ -214,9 +214,10 @@ Printable(const std::string& name)
 
 // "NAME (BeBox)", numbered when that exists too. A name too long for the
 // host (255 bytes) is shortened, never in the middle of a UTF-8
-// character.
+// character. With 'reuseFolder', a folder of such a name that is there
+// already (from a sync tried before) is the one.
 std::string
-ConflictName(const std::string& path)
+ConflictName(const std::string& path, bool reuseFolder = false)
 {
 	size_t slash = path.find_last_of('/');
 	std::string folder = slash == std::string::npos ? std::string()
@@ -233,12 +234,12 @@ ConflictName(const std::string& path)
 		return folder + leaf.substr(0, keep) + suffix;
 	};
 	std::string base = named(" (BeBox)");
-	struct stat st;
-	if (lstat(base.c_str(), &st) != 0)
-		return base;
-	for (int i = 2; i < 1000; i++) {
-		std::string name = named(" (BeBox " + std::to_string(i) + ")");
-		if (lstat(name.c_str(), &st) != 0)
+	for (int i = 1; i < 1000; i++) {
+		std::string name = i == 1 ? base
+			: named(" (BeBox " + std::to_string(i) + ")");
+		struct stat st;
+		if (lstat(name.c_str(), &st) != 0
+			|| (reuseFolder && S_ISDIR(st.st_mode)))
 			return name;
 	}
 	return base;
@@ -728,8 +729,25 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 	const int kMaxDepth = 512;
 	u64 dataLeft = volume.Size();
 
-	std::function<void(u64, const std::string&, int)> walk
-		= [&](u64 directory, const std::string& relative, int depth) {
+	// BeOS replaced a file by a folder: the host's file, set aside until
+	// the sync has worked (then deleted, else put back as a copy)
+	std::vector<std::pair<std::string, std::string> > setAside;
+	// BeOS replaced a folder by a file: the file, written beside the
+	// host's folder, takes its place once the folder is deleted
+	struct Deferred {
+		std::string temporary;
+		std::string host;
+		std::string relative;
+		s64 modified;
+		std::vector<BfsAttribute> attributes;
+	};
+	std::vector<Deferred> deferred;
+
+	// 'relative': the path on the volume (and in the snapshot); 'hostDir':
+	// the host folder it goes to (another for a conflict)
+	std::function<void(u64, const std::string&, const std::string&, int)> walk
+		= [&](u64 directory, const std::string& relative,
+			const std::string& hostDir, int depth) {
 		BfsReader::RawEntries entries;
 		if (!reader.ListBlock(directory, entries)) {
 			failed("cannot read the directory " + (relative.empty() ? "/"
@@ -746,7 +764,7 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 				continue;
 			}
 			std::string childRelative = relative + "/" + item.first;
-			std::string host = fFolder + childRelative;
+			std::string host = hostDir + "/" + item.first;
 			BfsReader::Stat stat;
 			std::vector<BfsAttribute> attributes;
 			if (!inodes.insert(item.second).second) {
@@ -773,10 +791,36 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 			bool hostExists = lstat(host.c_str(), &hostStat) == 0;
 			if (stat.directory) {
 				if (hostExists && !S_ISDIR(hostStat.st_mode)) {
-					// a link (or a file) on the host where BeOS has a
-					// folder: never write through it
-					failed(host + " is not a folder on the host", 0);
-					continue;
+					// A file or a link on the host where BeOS has a folder
+					// (never written through). A file unchanged since
+					// power on: BeOS deleted it and made the folder, which
+					// replaces it. Else BeOS's folder is "NAME (BeBox)".
+					std::string temporary;
+					int fd = -1;
+					bool unchanged = S_ISREG(hostStat.st_mode)
+						&& record != records.end()
+						&& !record->second.directory
+						&& (u64)hostStat.st_size == record->second.hostSize
+						&& ModifiedNs(hostStat) == record->second.hostModified;
+					if (unchanged) {
+						fd = CreateTemporary(hostDir, 0600, temporary);
+						if (fd >= 0)
+							close(fd);
+					}
+					if (fd >= 0 && rename(host.c_str(), temporary.c_str())
+							== 0) {
+						setAside.push_back(std::make_pair(temporary, host));
+						hostExists = false;
+					} else {
+						if (fd >= 0)
+							unlink(temporary.c_str());
+						host = ConflictName(host, true);
+						hostExists = lstat(host.c_str(), &hostStat) == 0;
+						if (hostExists && !S_ISDIR(hostStat.st_mode)) {
+							failed(host + " is not a folder on the host", 0);
+							continue;
+						}
+					}
 				}
 				if (!hostExists) {
 					if (mkdir(host.c_str(), (stat.mode & 0777) | 0700) != 0) {
@@ -790,7 +834,7 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 				Record& done = records[childRelative];
 				done.directory = true;
 				done.attributesHash = hash;
-				walk(item.second, childRelative, depth + 1);
+				walk(item.second, childRelative, host, depth + 1);
 				// Tracker gives every volume a trash: leave it out while it
 				// is empty
 				if (!hostExists && (childRelative == "/home"
@@ -810,8 +854,14 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 				}
 				continue;
 			}
+			// a folder unchanged since power on where BeOS has a file:
+			// BeOS deleted it and made the file, which replaces it once
+			// the folder's files are deleted (below)
+			bool replacesFolder = hostExists && S_ISDIR(hostStat.st_mode)
+				&& record != records.end() && record->second.directory
+				&& ModifiedNs(hostStat) == record->second.hostModified;
 			std::string target = host;
-			if (hostExists && (record == records.end()
+			if (!replacesFolder && hostExists && (record == records.end()
 					|| (u64)hostStat.st_size != record->second.hostSize
 					|| ModifiedNs(hostStat) != record->second.hostModified)) {
 				// changed on both sides: the host keeps its version
@@ -845,6 +895,17 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 			}
 			if (close(fd) != 0 && writeError == 0)
 				writeError = errno;
+			if (readOk && writeError == 0 && replacesFolder) {
+				deferred.push_back({ temporary, host, childRelative,
+					stat.modified, attributes });
+				copied++;
+				Record& done = records[childRelative];
+				done.directory = false;
+				done.bfsModified = stat.modified;
+				done.bfsSize = stat.size;
+				done.attributesHash = hash;
+				continue;
+			}
 			if (readOk && writeError == 0
 				&& rename(temporary.c_str(), target.c_str()) != 0)
 				writeError = errno;
@@ -877,7 +938,7 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 			done.attributesHash = hash;
 		}
 	};
-	walk(reader.RootBlock(), "", 0);
+	walk(reader.RootBlock(), "", fFolder, 0);
 	if (reader.ReadLimitReached())
 		failed("the volume is damaged (reading it does not end)", 0);
 
@@ -889,7 +950,39 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 		&& rootRecord->second.attributesHash != HashAttributes(rootAttributes))
 		_WriteHostAttributes(fFolder, rootAttributes);
 
+	// a file written beside its place: there, or as a copy
+	auto place = [&](const Deferred& file, bool asCopy) {
+		std::string target = file.host;
+		if (asCopy || rename(file.temporary.c_str(), target.c_str()) != 0) {
+			target = ConflictName(file.host);
+			if (rename(file.temporary.c_str(), target.c_str()) != 0) {
+				// copied again from the volume (kept) next time
+				failed(target, errno);
+				unlink(file.temporary.c_str());
+				records[file.relative].bfsSize = ~(u64)0;
+				return;
+			}
+			conflicts.push_back(Leaf(target));
+		}
+		struct timeval times[2];
+		times[0].tv_sec = times[1].tv_sec
+			= (time_t)BfsWriter::FromBfsTime(file.modified);
+		times[0].tv_usec = times[1].tv_usec = 0;
+		utimes(target.c_str(), times);
+		_WriteHostAttributes(target, file.attributes);
+	};
+
 	if (!failures.empty()) {
+		// The host's files set aside go back (as copies: BeOS's folder
+		// is in their place), BeOS's files waiting for a folder to go
+		// are copies beside it.
+		for (const auto& item : setAside) {
+			std::string copy = ConflictName(item.second);
+			if (rename(item.first.c_str(), copy.c_str()) == 0)
+				conflicts.push_back(Leaf(copy));
+		}
+		for (const Deferred& file : deferred)
+			place(file, true);
 		// No deletions: what was not seen may still be on the volume, and
 		// a file BeOS moved may not be at its new place yet. The volume
 		// stays (BeOS gets it back at the next power on); the snapshot
@@ -937,6 +1030,27 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 				deleted++;
 		}
 		close(parent);
+	}
+	// what BeOS replaced: the host's files set aside are deleted, folders
+	// now empty give their place to BeOS's files
+	for (const auto& item : setAside) {
+		if (unlink(item.first.c_str()) == 0)
+			deleted++;
+	}
+	for (const Deferred& file : deferred) {
+		if (rmdir(file.host.c_str()) == 0)
+			deleted++;
+		place(file, false);
+	}
+	if (failureCount > 0) {
+		// a file could not be put in place: it is a temporary file still
+		// (the volume is kept, the sync tried again)
+		error = "Not all of BeOS's changes to the shared folder " + fFolder
+			+ " could be made (" + failures[0] + "). The volume is kept; "
+			"the sync is tried again at the next power on.";
+		fRecords.assign(records.begin(), records.end());
+		_SaveSnapshot();
+		return false;
 	}
 
 	if (copied > 0 || deleted > 0 || !conflicts.empty()) {

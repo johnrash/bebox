@@ -43,6 +43,13 @@ Check(bool ok, const std::string& what)
 }
 
 
+std::string
+Leaf(const std::string& path)
+{
+	return path.substr(path.rfind('/') + 1);
+}
+
+
 bool
 Exists(const std::string& path)
 {
@@ -61,6 +68,9 @@ WriteText(const std::string& path, const std::string& text)
 std::string
 ReadText(const std::string& path)
 {
+	struct stat st;
+	if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+		return "(not a file)";
 	std::ifstream in(path);
 	return std::string((std::istreambuf_iterator<char>(in)),
 		std::istreambuf_iterator<char>());
@@ -446,6 +456,142 @@ TestLongConflict(const std::string& work)
 		"conflict: copy of a long name (" + std::to_string(copy.size())
 			+ " bytes) " + error);
 }
+
+// Names in a folder, but "." and "..".
+std::set<std::string>
+List(const std::string& folder)
+{
+	std::set<std::string> names;
+	if (DIR* dir = opendir(folder.c_str())) {
+		while (struct dirent* entry = readdir(dir)) {
+			std::string name = entry->d_name;
+			if (name != "." && name != "..")
+				names.insert(name);
+		}
+		closedir(dir);
+	}
+	return names;
+}
+
+
+bool
+IsFolder(const std::string& path)
+{
+	struct stat st;
+	return lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+
+// BeOS put a folder where the host has a file, or a file where it has a
+// folder: an unchanged one is replaced, a changed one (or a link) stays
+// and BeOS's is "NAME (BeBox)". A sync tried again makes no second copy.
+void
+TestFolderAndFile(const std::string& work)
+{
+	enum Host { kUnchanged, kChanged, kLink };
+	for (bool folderOnBeOS : { true, false }) {
+		for (Host host : { kUnchanged, kChanged, kLink }) {
+			if (!folderOnBeOS && host == kLink)
+				continue;
+			for (int variant = 0; variant < 3; variant++) {
+				// a sync that works, fails, or a long name that fails
+				bool failing = variant > 0;
+				bool longName = variant == 2;
+				if (longName && host != kChanged)
+					continue;
+				std::string name = longName ? std::string(250, 'n') : "x";
+				std::string what = std::string(folderOnBeOS
+					? "folder for a " : "file for a ")
+					+ (host == kUnchanged ? "unchanged " : host == kChanged
+						? "changed " : "")
+					+ (host == kLink ? "link" : folderOnBeOS ? "file"
+						: "folder")
+					+ (failing ? ", the sync failing" : "")
+					+ (longName ? ", a long name" : "") + ": ";
+				Share share(work, "replace");
+				const std::string x = share.folder + "/" + name;
+				WriteText(share.folder + "/gone.txt", "deleted in BeOS");
+				if (folderOnBeOS)
+					WriteText(x, "host file");
+				else {
+					mkdir(x.c_str(), 0755);
+					WriteText(x + "/f.txt", "in the host folder");
+				}
+				SharedFolder shared(share.folder, share.image);
+				std::string report, error;
+				shared.Prepare(report, error);
+				if (host == kChanged) {
+					if (folderOnBeOS)
+						WriteText(x, "host file, edited");
+					else
+						WriteText(x + "/new.txt", "new on the host");
+				} else if (host == kLink) {
+					unlink(x.c_str());
+					mkdir(share.Outside().c_str(), 0755);
+					symlink(share.Outside().c_str(), x.c_str());
+				}
+				BfsWriter::Node root = FolderNode("replace");
+				if (folderOnBeOS) {
+					BfsWriter::Node folder = FolderNode(name);
+					folder.children.push_back(TextNode("inner.txt",
+						"from BeOS"));
+					root.children.push_back(folder);
+				} else
+					root.children.push_back(TextNode(name, "BeOS file"));
+				if (failing)	// a name the host cannot have
+					root.children.push_back(TextNode("a/b", "refused"));
+				Rewrite(share.image, root);
+				bool synced = shared.Sync(report, error);
+				bool again = failing && !shared.Sync(report, error);
+				std::set<std::string> names = List(share.folder);
+				bool temporaries = false;
+				for (const std::string& name : names)
+					temporaries |= name.compare(0, 12, ".bebox-sync-") == 0;
+				Check(synced == !failing && (!failing || again)
+					&& !temporaries, what + "synced as expected ("
+					+ error.substr(0, 80) + ")");
+				std::string copy = share.folder + "/"
+					+ name.substr(0, 255 - 8) + " (BeBox)";
+				bool replaced = host == kUnchanged && !failing;
+				if (folderOnBeOS) {
+					std::string folder = replaced || host == kUnchanged
+						? x : copy;
+					Check(IsFolder(folder)
+						&& ReadText(folder + "/inner.txt") == "from BeOS",
+						what + "BeOS's folder at " + Leaf(folder));
+					if (host == kChanged)
+						Check(ReadText(x) == "host file, edited", what
+							+ "the host's file kept");
+					if (host == kUnchanged && failing)
+						Check(ReadText(copy) == "host file", what
+							+ "the host's file put back as a copy");
+					if (host == kLink)
+						Check(List(share.Outside()).empty(), what
+							+ "nothing through the link");
+				} else {
+					if (replaced)
+						Check(ReadText(x) == "BeOS file", what
+							+ "BeOS's file in place of the folder");
+					else {
+						Check(IsFolder(x) && ReadText(copy) == "BeOS file",
+							what + "BeOS's file as a copy beside the folder");
+					}
+					if (host == kChanged)
+						Check(ReadText(x + "/new.txt") == "new on the host",
+							what + "the host's new file kept");
+				}
+				size_t copies = 0;
+				for (const std::string& name : names)
+					copies += name.find("(BeBox") != std::string::npos;
+				Check(copies <= 1, what + std::to_string(copies)
+					+ " copies");
+				Check(Exists(share.folder + "/gone.txt") == failing,
+					what + (failing ? "nothing deleted" : "BeOS's deletion "
+						"made"));
+			}
+		}
+	}
+}
 }	// namespace
 
 
@@ -466,6 +612,7 @@ main(int argc, char** argv)
 		{ "permissions", TestPermissions },
 		{ "names", TestNames },
 		{ "conflict", TestLongConflict },
+		{ "replace", TestFolderAndFile },
 	};
 	for (const auto& test : tests) {
 		if (only.empty() || only == test.name)
