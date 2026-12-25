@@ -142,6 +142,29 @@ IsPlainName(const std::string& name)
 }
 
 
+// The folder 'relative' (from 'folder') is in, opened name by name
+// without following a link (-1 if a link or no folder is on the way):
+// what is done through it stays inside the shared folder, also when the
+// host changes the folders meanwhile.
+int
+OpenParent(const std::string& folder, const std::string& relative)
+{
+	int fd = open(folder.c_str(), O_RDONLY | O_DIRECTORY);
+	size_t start = 1;
+	size_t slash = relative.find('/', start);
+	while (fd >= 0 && slash != std::string::npos) {
+		std::string name = relative.substr(start, slash - start);
+		int next = name.empty() || name == "." || name == ".." ? -1
+			: openat(fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+		close(fd);
+		fd = next;
+		start = slash + 1;
+		slash = relative.find('/', start);
+	}
+	return fd;
+}
+
+
 // A name for a message: control characters as '?'.
 std::string
 Printable(const std::string& name)
@@ -796,17 +819,24 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 	});
 	for (const std::string& relative : gone) {
 		const Record& record = records[relative];
-		std::string host = fFolder + relative;
 		struct stat hostStat;
-		if (lstat(host.c_str(), &hostStat) != 0)
+		// never through a link the host has put in place of a folder
+		int parent = OpenParent(fFolder, relative);
+		if (parent < 0)
 			continue;
-		if (record.directory) {
-			if (S_ISDIR(hostStat.st_mode) && rmdir(host.c_str()) == 0)
+		std::string leaf = Leaf(relative);
+		if (fstatat(parent, leaf.c_str(), &hostStat, AT_SYMLINK_NOFOLLOW)
+				== 0) {
+			if (record.directory) {
+				if (S_ISDIR(hostStat.st_mode)
+					&& unlinkat(parent, leaf.c_str(), AT_REMOVEDIR) == 0)
+					deleted++;
+			} else if ((u64)hostStat.st_size == record.hostSize
+				&& ModifiedNs(hostStat) == record.hostModified
+				&& unlinkat(parent, leaf.c_str(), 0) == 0)
 				deleted++;
-		} else if ((u64)hostStat.st_size == record.hostSize
-			&& ModifiedNs(hostStat) == record.hostModified
-			&& unlink(host.c_str()) == 0)
-			deleted++;
+		}
+		close(parent);
 	}
 
 	if (copied > 0 || deleted > 0 || !conflicts.empty()) {

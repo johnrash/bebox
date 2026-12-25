@@ -4,7 +4,7 @@
  * nothing that either side still has.
  * Copyright 2026, the BeBox emulator authors. MIT License.
  *
- *   sync-tests WORKDIR
+ *   sync-tests WORKDIR [TEST]
  */
 
 #include "core/storage/BfsReader.h"
@@ -225,6 +225,35 @@ TestFolderLoop(const std::string& work)
 		"loop: volume kept");
 }
 
+
+// BeOS deleted a folder that the host has since moved elsewhere, with a
+// link in its place: nothing at the link's target is deleted.
+void
+TestDeleteThroughLink(const std::string& work)
+{
+	Share share(work, "link");
+	mkdir((share.folder + "/sub").c_str(), 0755);
+	mkdir((share.folder + "/sub/deeper").c_str(), 0755);
+	WriteText(share.folder + "/sub/f.txt", "precious");
+	WriteText(share.folder + "/sub/deeper/g.txt", "precious too");
+	WriteText(share.folder + "/gone.txt", "deleted in BeOS");
+	SharedFolder shared(share.folder, share.image);
+	std::string report, error;
+	Check(shared.Prepare(report, error), "link: folder shared");
+	mkdir(share.Outside().c_str(), 0755);
+	rename((share.folder + "/sub").c_str(),
+		(share.Outside() + "/sub").c_str());
+	Check(symlink((share.Outside() + "/sub").c_str(),
+		(share.folder + "/sub").c_str()) == 0, "link: sub is a link");
+	BfsWriter::Node root = FolderNode("link");	// BeOS deleted it all
+	Rewrite(share.image, root);
+	bool synced = shared.Sync(report, error);
+	Check(synced && !Exists(share.folder + "/gone.txt"), "link: synced ("
+		+ report + error + ")");
+	Check(ReadText(share.Outside() + "/sub/f.txt") == "precious"
+		&& ReadText(share.Outside() + "/sub/deeper/g.txt") == "precious too",
+		"link: nothing deleted at the link's target");
+}
 }	// namespace
 
 
@@ -232,8 +261,20 @@ int
 main(int argc, char** argv)
 {
 	std::string work = argc > 1 ? argv[1] : "/tmp";
+	// a test's name as the second argument: that one only
+	std::string only = argc > 2 ? argv[2] : "";
 	umask(022);
-	TestFolderLoop(work);
+	const struct {
+		const char* name;
+		void (*run)(const std::string&);
+	} tests[] = {
+		{ "loop", TestFolderLoop },
+		{ "link", TestDeleteThroughLink },
+	};
+	for (const auto& test : tests) {
+		if (only.empty() || only == test.name)
+			test.run(work);
+	}
 	printf("%d failures\n", sFailures);
 	return sFailures == 0 ? 0 : 1;
 }
