@@ -74,25 +74,30 @@ private:
 		u64 attributesHash = 0;
 	};
 
+			bool				_Prepare(std::string& report,
+									std::string& error);
+			bool				_SyncBack(std::string& report,
+									std::string& error);
 			bool				_Build(std::string& error);
 			bool				_Sync(DiskImage& image, std::string& report,
 									std::string& error);
 			bool				_ScanFolder(const std::string& relative,
 									BfsWriter::Node& node, u64& bytes,
-									std::string& error);
+									int depth, std::string& error);
 			void				_Record(const std::string& relative,
 									const BfsWriter::Node& node);
 			bool				_SaveSnapshot();
 			bool				_LoadSnapshot();
 			std::vector<BfsAttribute> _HostAttributes(
 									const std::string& path);
-			void				_WriteHostAttributes(const std::string& path,
+			bool				_WriteHostAttributes(const std::string& path,
 									std::vector<BfsAttribute> attributes);
 
 			std::string			fFolder;
 			std::string			fSnapshotFolder;
 			std::string			fImage;
 			HostAttributes*		fAttributes;
+			int					fTooDeep;
 			std::vector<std::pair<std::string, Record> > fRecords;
 };
 

@@ -20,10 +20,14 @@
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
+#include <climits>
 #include <functional>
+#include <map>
+#include <pthread.h>
 #include <set>
 #include <string>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <vector>
 
@@ -267,7 +271,7 @@ TestDeleteThroughLink(const std::string& work)
 }
 
 // A snapshot cut off (version 2: its end line; version 1, written by 1.2
-// and 1.3: as far as it shows) is refused, and both files are kept; a
+// and 1.3: as far as it shows) or without the root's record is refused, and both files are kept; a
 // whole version 1 snapshot (an upgrade) still syncs.
 void
 TestSnapshotCut(const std::string& work)
@@ -287,6 +291,18 @@ TestSnapshotCut(const std::string& work)
 			false },
 		{ "cut in a line", [](const std::string& text) {
 			return text.substr(0, text.size() - 12); }, false },
+		{ "no records", [](const std::string& text) {
+			return text.substr(0, text.find('\n') + 1) + "end\t0\n"; },
+			false },
+		{ "no root record", [](const std::string& text) {
+			// the root's line out, the count to match
+			size_t root = text.find("\nD\t\t") + 1;
+			std::string rest = text.substr(0, root)
+				+ text.substr(text.find('\n', root) + 1);
+			size_t end = rest.rfind("end\t");
+			u64 count = strtoull(rest.c_str() + end + 4, nullptr, 10);
+			return rest.substr(0, end) + "end\t" + std::to_string(count - 1)
+				+ "\n"; }, false },
 		{ "version 1", [](const std::string& text) {
 			std::string old = text.substr(0, text.rfind("end\t"));
 			old[20] = '1';
@@ -542,7 +558,9 @@ TestFolderAndFile(const std::string& work)
 					root.children.push_back(TextNode("a/b", "refused"));
 				Rewrite(share.image, root);
 				bool synced = shared.Sync(report, error);
+				std::string told = report + error;
 				bool again = failing && !shared.Sync(report, error);
+				std::string toldAgain = report + error;
 				std::set<std::string> names = List(share.folder);
 				bool temporaries = false;
 				for (const std::string& name : names)
@@ -580,6 +598,17 @@ TestFolderAndFile(const std::string& work)
 						Check(ReadText(x + "/new.txt") == "new on the host",
 							what + "the host's new file kept");
 				}
+				// the user is told of a copy made, once
+				bool copyMade = Exists(copy);
+				std::string copyName = Leaf(copy);
+				Check(!copyMade || told.find(copyName) != std::string::npos,
+					what + "the copy reported");
+				if (copyMade && host == kUnchanged && folderOnBeOS)
+					Check(told.find("host's version kept") != std::string::npos,
+						what + "reported as the host's version");
+				if (failing)
+					Check(toldAgain.find(copyName) == std::string::npos,
+						what + "not reported again when tried again");
 				size_t copies = 0;
 				for (const std::string& name : names)
 					copies += name.find("(BeBox") != std::string::npos;
@@ -636,6 +665,281 @@ TestFlush(const std::string& work)
 	close(pipeEnds[1]);
 	Check(!FlushToDisk(pipeEnds[1], "closed"), "flush: a real error is one");
 }
+
+// Runs 'work' on a thread with a stack of 'size' bytes (as the app's job
+// thread: 256 KB on Haiku).
+void
+OnSmallStack(size_t size, const std::function<void()>& work)
+{
+	pthread_attr_t attributes;
+	pthread_attr_init(&attributes);
+	pthread_attr_setstacksize(&attributes, size);
+	pthread_t thread;
+	auto run = [](void* data) -> void* {
+		(*(const std::function<void()>*)data)();
+		return nullptr;
+	};
+	if (pthread_create(&thread, &attributes, run, (void*)&work) == 0)
+		pthread_join(thread, nullptr);
+	else
+		Check(false, "deep: a thread to run on");
+	pthread_attr_destroy(&attributes);
+}
+
+
+// Folders as deep as a BeOS path allows (512 levels of one letter), on the
+// host and on the volume, shared and synced from a thread with a small
+// stack.
+void
+TestDeepFolders(const std::string& work)
+{
+	Share share(work, "deep");
+	// as deep as the host's paths allow too (Haiku: 1024 bytes), room
+	// left for a temporary file's name
+	char* real = realpath(share.folder.c_str(), nullptr);
+	int room = (int)(PATH_MAX - 1 - (real != nullptr ? strlen(real)
+		: share.folder.size()) - 40) / 2;
+	free(real);
+	const int kLevels = std::min(500, room);
+	std::string path = share.folder;
+	for (int i = 0; i < kLevels; i++) {
+		path += "/d";
+		mkdir(path.c_str(), 0755);
+	}
+	WriteText(path + "/bottom.txt", "host");
+	bool prepared = false, synced = false;
+	std::string report, error;
+	SharedFolder shared(share.folder, share.image);
+	OnSmallStack(256 << 10, [&]() {
+		prepared = shared.Prepare(report, error);
+	});
+	Check(prepared, "deep: " + std::to_string(kLevels) + " host folders shared ("
+		+ error + ")");
+
+	// BeOS made a file at the bottom
+	BfsWriter::Node root = FolderNode("deep");
+	BfsWriter::Node* node = &root;
+	for (int i = 0; i < kLevels; i++) {
+		node->children.push_back(FolderNode("d"));
+		node = &node->children.back();
+	}
+	node->children.push_back(TextNode("bottom.txt", "host"));
+	node->children.push_back(TextNode("beos.txt", "from BeOS"));
+	Rewrite(share.image, root);
+	OnSmallStack(256 << 10, [&]() {
+		synced = shared.Sync(report, error);
+	});
+	Check(synced && ReadText(path + "/beos.txt") == "from BeOS",
+		"deep: " + std::to_string(kLevels) + " folders on the volume synced ("
+		+ error + ")");
+
+	// deeper on the host than BeOS can go: shared without those (where
+	// the host's paths allow it)
+	if (room < 520) {
+		printf("skip: deep: more than 512 levels (paths of %d bytes)\n",
+			PATH_MAX);
+		return;
+	}
+	Share deeper(work, "deeper");
+	path = deeper.folder;
+	for (int i = 0; i < 520; i++) {
+		path += "/d";
+		mkdir(path.c_str(), 0755);
+	}
+	SharedFolder more(deeper.folder, deeper.image);
+	error.clear();
+	OnSmallStack(256 << 10, [&]() {
+		prepared = more.Prepare(report, error);
+	});
+	Check(prepared && report.find("not shared") != std::string::npos,
+		"deep: 520 host folders shared but the deepest (" + report + error
+		+ ")");
+}
+
+// Attributes as Haiku keeps them: on the node a path leads to, links
+// followed (BNode(path)).
+class LinkFollowingAttributes : public HostAttributes {
+public:
+	virtual bool Read(const std::string& path,
+		std::vector<BfsAttribute>& attributes)
+	{
+		attributes = store[Real(path)];
+		return true;
+	}
+
+	virtual bool Write(const std::string& path,
+		const std::vector<BfsAttribute>& attributes)
+	{
+		store[Real(path)] = attributes;
+		return true;
+	}
+
+	static std::string Real(const std::string& path)
+	{
+		char* real = realpath(path.c_str(), nullptr);
+		std::string result = real != nullptr ? real : path;
+		free(real);
+		return result;
+	}
+
+	std::map<std::string, std::vector<BfsAttribute> > store;
+};
+
+
+// BeOS changed only a file's attributes, and the host has put a link in
+// the file's place: nothing is written at the link's target. A shared
+// folder that is itself a link still gets its attributes.
+void
+TestAttributesThroughLink(const std::string& work)
+{
+	Share share(work, "attributes");
+	mkdir(share.Outside().c_str(), 0755);
+	const std::string target = share.Outside() + "/target.txt";
+	WriteText(target, "text");
+	WriteText(share.folder + "/a.txt", "text");
+	// the shared folder is reached through a link
+	std::string linked = work + "/attributes-link";
+	unlink(linked.c_str());
+	symlink(LinkFollowingAttributes::Real(share.folder).c_str(),
+		linked.c_str());
+
+	LinkFollowingAttributes attributes;
+	BfsAttribute type = { "BEOS:TYPE", 0x4d494d53,
+		std::vector<u8>({ 't', 'e', 'x', 't', '/', 'p', 0 }) };
+	attributes.store[LinkFollowingAttributes::Real(share.folder + "/a.txt")]
+		.push_back(type);
+	attributes.store[LinkFollowingAttributes::Real(share.folder)]
+		.push_back(type);
+	SharedFolder shared(linked, share.image, &attributes);
+	std::string report, error;
+	bool prepared = shared.Prepare(report, error);
+	Check(prepared, "attributes: shared (" + error + ")");
+	attributes.store.clear();
+	unlink((share.folder + "/a.txt").c_str());
+	symlink(LinkFollowingAttributes::Real(target).c_str(),
+		(share.folder + "/a.txt").c_str());
+
+	// The volume as it was, but BeOS changed the attributes of a.txt and
+	// of the folder (as if: the snapshot has other ones).
+	std::string snapshot = ReadText(share.image + ".snapshot");
+	std::string changed;
+	size_t position = 0;
+	while (position < snapshot.size()) {
+		size_t end = snapshot.find('\n', position);
+		if (end == std::string::npos)
+			end = snapshot.size();
+		std::string line = snapshot.substr(position, end - position);
+		position = end + 1;
+		if (line.compare(0, 3, "D\t\t") == 0
+			|| line.compare(0, 9, "F\t/a.txt\t") == 0)
+			line = line.substr(0, line.rfind('\t')) + "\t1";
+		changed += line + "\n";
+	}
+	WriteText(share.image + ".snapshot", changed);
+	bool synced = shared.Sync(report, error);
+	Check(synced, "attributes: synced (" + report + error + ")");
+	Check(attributes.store[LinkFollowingAttributes::Real(target)].empty(),
+		"attributes: nothing written at the link's target");
+	Check(!attributes.store[LinkFollowingAttributes::Real(share.folder)]
+		.empty(), "attributes: the linked shared folder got its own");
+}
+
+// What a sync changes on the host is flushed before the volume goes,
+// also when it only made folders or wrote attributes, and folders made
+// are reported (attributes are not: Tracker changes them all the time);
+// the trash folders a sync makes and removes again count for nothing.
+void
+TestFoldersAndAttributes(const std::string& work)
+{
+	void (*original)() = SharedFolder::sFlushHost;
+	SharedFolder::sFlushHost = CountFlush;
+	BfsAttribute type = { "BEOS:TYPE", 0x4d494d53,
+		std::vector<u8>({ 't', 'e', 'x', 't', '/', 'p', 0 }) };
+
+	enum Kind { kFolders, kTrash, kFileAttributes, kFolderAttributes,
+		kFailing };
+	const char* names[] = { "only folders", "only the empty trash",
+		"only a file's attributes", "only the folder's attributes",
+		"folders, the sync failing" };
+	for (Kind kind : { kFolders, kTrash, kFileAttributes, kFolderAttributes,
+			kFailing }) {
+		std::string what = std::string("flush, ") + names[kind] + ": ";
+		Share share(work, "made");
+		LinkFollowingAttributes attributes;
+		if (kind == kFileAttributes || kind == kFolderAttributes) {
+			WriteText(share.folder + "/a.txt", "a");
+			std::string path = kind == kFileAttributes
+				? share.folder + "/a.txt" : share.folder;
+			attributes.store[LinkFollowingAttributes::Real(path)]
+				.push_back(type);
+		}
+		SharedFolder shared(share.folder, share.image, &attributes);
+		std::string report, error;
+		shared.Prepare(report, error);
+		if (kind == kFileAttributes || kind == kFolderAttributes) {
+			// BeOS changed the attributes: the snapshot has other ones
+			std::string snapshot = ReadText(share.image + ".snapshot");
+			std::string changed;
+			size_t position = 0;
+			while (position < snapshot.size()) {
+				size_t end = snapshot.find('\n', position);
+				if (end == std::string::npos)
+					end = snapshot.size();
+				std::string line = snapshot.substr(position, end - position);
+				position = end + 1;
+				if ((kind == kFolderAttributes
+						&& line.compare(0, 3, "D\t\t") == 0)
+					|| (kind == kFileAttributes
+						&& line.compare(0, 9, "F\t/a.txt\t") == 0))
+					line = line.substr(0, line.rfind('\t')) + "\t1";
+				changed += line + "\n";
+			}
+			WriteText(share.image + ".snapshot", changed);
+		} else {
+			BfsWriter::Node root = FolderNode("made");
+			if (kind == kTrash) {
+				BfsWriter::Node home = FolderNode("home");
+				BfsWriter::Node desktop = FolderNode("Desktop");
+				desktop.children.push_back(FolderNode("Trash"));
+				home.children.push_back(desktop);
+				root.children.push_back(home);
+			} else {
+				BfsWriter::Node outer = FolderNode("outer");
+				BfsWriter::Node inner = FolderNode("inner");
+				inner.children.push_back(FolderNode("innermost"));
+				outer.children.push_back(inner);
+				root.children.push_back(outer);
+				if (kind == kFailing)	// a name the host cannot have
+					root.children.push_back(TextNode("a/b", "refused"));
+			}
+			Rewrite(share.image, root);
+		}
+		sFlushes = 0;
+		attributes.store.clear();
+		bool synced = shared.Sync(report, error);
+		Check(synced == (kind != kFailing), what + "synced as expected ("
+			+ error.substr(0, 60) + ")");
+		int flushes = kind == kTrash ? 0 : 1;
+		Check(sFlushes == flushes, what + std::to_string(sFlushes)
+			+ " flush(es), " + std::to_string(flushes) + " expected");
+		if (kind == kFolders) {
+			Check(IsFolder(share.folder + "/outer/inner/innermost")
+				&& report.find("0 file(s) and 3 folder(s) from BeOS")
+					!= std::string::npos, what + "reported (" + report + ")");
+		} else if (kind == kFailing) {
+			Check(IsFolder(share.folder + "/outer/inner/innermost"),
+				what + "the folders made");
+		} else {
+			Check(report.empty(), what + "nothing reported (" + report + ")");
+			if (kind == kTrash)
+				Check(!Exists(share.folder + "/home"), what
+					+ "no trash folders left");
+			else
+				Check(!attributes.store.empty(), what + "attributes written");
+		}
+	}
+	SharedFolder::sFlushHost = original;
+}
 }	// namespace
 
 
@@ -658,6 +962,9 @@ main(int argc, char** argv)
 		{ "conflict", TestLongConflict },
 		{ "replace", TestFolderAndFile },
 		{ "flush", TestFlush },
+		{ "deep", TestDeepFolders },
+		{ "attributes", TestAttributesThroughLink },
+		{ "made", TestFoldersAndAttributes },
 	};
 	for (const auto& test : tests) {
 		if (only.empty() || only == test.name)
