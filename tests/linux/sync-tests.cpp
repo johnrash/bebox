@@ -843,6 +843,103 @@ TestAttributesThroughLink(const std::string& work)
 	Check(!attributes.store[LinkFollowingAttributes::Real(share.folder)]
 		.empty(), "attributes: the linked shared folder got its own");
 }
+
+// What a sync changes on the host is flushed before the volume goes,
+// also when it only made folders or wrote attributes, and folders made
+// are reported (attributes are not: Tracker changes them all the time);
+// the trash folders a sync makes and removes again count for nothing.
+void
+TestFoldersAndAttributes(const std::string& work)
+{
+	void (*original)() = SharedFolder::sFlushHost;
+	SharedFolder::sFlushHost = CountFlush;
+	BfsAttribute type = { "BEOS:TYPE", 0x4d494d53,
+		std::vector<u8>({ 't', 'e', 'x', 't', '/', 'p', 0 }) };
+
+	enum Kind { kFolders, kTrash, kFileAttributes, kFolderAttributes,
+		kFailing };
+	const char* names[] = { "only folders", "only the empty trash",
+		"only a file's attributes", "only the folder's attributes",
+		"folders, the sync failing" };
+	for (Kind kind : { kFolders, kTrash, kFileAttributes, kFolderAttributes,
+			kFailing }) {
+		std::string what = std::string("flush, ") + names[kind] + ": ";
+		Share share(work, "made");
+		LinkFollowingAttributes attributes;
+		if (kind == kFileAttributes || kind == kFolderAttributes) {
+			WriteText(share.folder + "/a.txt", "a");
+			std::string path = kind == kFileAttributes
+				? share.folder + "/a.txt" : share.folder;
+			attributes.store[LinkFollowingAttributes::Real(path)]
+				.push_back(type);
+		}
+		SharedFolder shared(share.folder, share.image, &attributes);
+		std::string report, error;
+		shared.Prepare(report, error);
+		if (kind == kFileAttributes || kind == kFolderAttributes) {
+			// BeOS changed the attributes: the snapshot has other ones
+			std::string snapshot = ReadText(share.image + ".snapshot");
+			std::string changed;
+			size_t position = 0;
+			while (position < snapshot.size()) {
+				size_t end = snapshot.find('\n', position);
+				if (end == std::string::npos)
+					end = snapshot.size();
+				std::string line = snapshot.substr(position, end - position);
+				position = end + 1;
+				if ((kind == kFolderAttributes
+						&& line.compare(0, 3, "D\t\t") == 0)
+					|| (kind == kFileAttributes
+						&& line.compare(0, 9, "F\t/a.txt\t") == 0))
+					line = line.substr(0, line.rfind('\t')) + "\t1";
+				changed += line + "\n";
+			}
+			WriteText(share.image + ".snapshot", changed);
+		} else {
+			BfsWriter::Node root = FolderNode("made");
+			if (kind == kTrash) {
+				BfsWriter::Node home = FolderNode("home");
+				BfsWriter::Node desktop = FolderNode("Desktop");
+				desktop.children.push_back(FolderNode("Trash"));
+				home.children.push_back(desktop);
+				root.children.push_back(home);
+			} else {
+				BfsWriter::Node outer = FolderNode("outer");
+				BfsWriter::Node inner = FolderNode("inner");
+				inner.children.push_back(FolderNode("innermost"));
+				outer.children.push_back(inner);
+				root.children.push_back(outer);
+				if (kind == kFailing)	// a name the host cannot have
+					root.children.push_back(TextNode("a/b", "refused"));
+			}
+			Rewrite(share.image, root);
+		}
+		sFlushes = 0;
+		attributes.store.clear();
+		bool synced = shared.Sync(report, error);
+		Check(synced == (kind != kFailing), what + "synced as expected ("
+			+ error.substr(0, 60) + ")");
+		int flushes = kind == kTrash ? 0 : 1;
+		Check(sFlushes == flushes, what + std::to_string(sFlushes)
+			+ " flush(es), " + std::to_string(flushes) + " expected");
+		if (kind == kFolders) {
+			Check(IsFolder(share.folder + "/outer/inner/innermost")
+				&& report.find("0 file(s) and 3 folder(s) from BeOS")
+					!= std::string::npos, what + "reported (" + report + ")");
+		} else if (kind == kFailing) {
+			Check(IsFolder(share.folder + "/outer/inner/innermost"),
+				what + "the folders made");
+		} else {
+			Check(report.empty(), what + "nothing reported (" + report + ")");
+			if (kind == kTrash)
+				Check(!Exists(share.folder + "/home"), what
+					+ "no trash folders left");
+			else
+				Check(!attributes.store.empty(), what + "attributes written");
+		}
+	}
+	SharedFolder::sFlushHost = original;
+}
 }	// namespace
 
 
@@ -867,6 +964,7 @@ main(int argc, char** argv)
 		{ "flush", TestFlush },
 		{ "deep", TestDeepFolders },
 		{ "attributes", TestAttributesThroughLink },
+		{ "made", TestFoldersAndAttributes },
 	};
 	for (const auto& test : tests) {
 		if (only.empty() || only == test.name)

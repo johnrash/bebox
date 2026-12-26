@@ -90,7 +90,7 @@ private:
 			bool				_LoadSnapshot();
 			std::vector<BfsAttribute> _HostAttributes(
 									const std::string& path);
-			void				_WriteHostAttributes(const std::string& path,
+			bool				_WriteHostAttributes(const std::string& path,
 									std::vector<BfsAttribute> attributes);
 
 			std::string			fFolder;

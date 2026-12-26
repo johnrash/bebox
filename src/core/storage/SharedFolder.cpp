@@ -355,24 +355,26 @@ SharedFolder::_HostAttributes(const std::string& path)
 }
 
 
-void
+// True when something was written.
+bool
 SharedFolder::_WriteHostAttributes(const std::string& path,
 	std::vector<BfsAttribute> attributes)
 {
 	if (fAttributes == nullptr || attributes.empty())
-		return;
+		return false;
 	// never through a link the host has put in place of a file or a folder
 	// (the attribute calls follow links); the shared folder itself may be
 	// one
 	struct stat st;
 	if (path != fFolder
 		&& (lstat(path.c_str(), &st) != 0 || S_ISLNK(st.st_mode)))
-		return;
+		return false;
 	if (HostIsLittleEndian()) {
 		for (BfsAttribute& attribute : attributes)
 			SwapAttribute(attribute.type, attribute.data);
 	}
 	fAttributes->Write(path, attributes);
+	return true;
 }
 
 
@@ -784,8 +786,20 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 
 	std::map<std::string, Record> records(fRecords.begin(), fRecords.end());
 	std::set<std::string> seen;
-	int copied = 0;
+	int copied = 0;		// files
+	int folders = 0;	// made on the host
 	int deleted = 0;
+	// attributes written (Tracker changes them often: not reported, but
+	// flushed like the rest)
+	int attributesWritten = 0;
+	auto writeAttributes = [&](const std::string& path,
+			const std::vector<BfsAttribute>& list) {
+		if (_WriteHostAttributes(path, list)) {
+			attributesWritten++;
+			return true;
+		}
+		return false;
+	};
 	std::vector<std::string> conflicts;		// BeOS's version as a copy
 	std::vector<std::string> hostCopies;	// the host's version as a copy
 	// what could not be read from the volume or written to the folder
@@ -903,15 +917,17 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 						}
 					}
 				}
+				bool wroteAttributes = false;
 				if (!hostExists) {
 					if (mkdir(host.c_str(), (stat.mode & 0777) | 0700) != 0) {
 						failed(host, errno);
 						continue;
 					}
-					_WriteHostAttributes(host, attributes);
+					folders++;
+					wroteAttributes = writeAttributes(host, attributes);
 				} else if (record == records.end()
 					|| record->second.attributesHash != hash)
-					_WriteHostAttributes(host, attributes);
+					writeAttributes(host, attributes);
 				Record& done = records[childRelative];
 				done.directory = true;
 				done.attributesHash = hash;
@@ -920,8 +936,12 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 				// is empty
 				if (!hostExists && (childRelative == "/home"
 						|| childRelative == "/home/Desktop"
-						|| childRelative == "/home/Desktop/Trash"))
-					rmdir(host.c_str());
+						|| childRelative == "/home/Desktop/Trash")
+					&& rmdir(host.c_str()) == 0) {
+					folders--;		// as if never made
+					if (wroteAttributes)
+						attributesWritten--;
+				}
 				continue;
 			}
 			bool changed = record == records.end()
@@ -930,7 +950,7 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 				|| record->second.bfsSize != stat.size;
 			if (!changed) {
 				if (record->second.attributesHash != hash) {
-					_WriteHostAttributes(host, attributes);
+					writeAttributes(host, attributes);
 					record->second.attributesHash = hash;
 				}
 				continue;
@@ -1003,7 +1023,7 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 				= (time_t)BfsWriter::FromBfsTime(stat.modified);
 			times[0].tv_usec = times[1].tv_usec = 0;
 			utimes(target.c_str(), times);
-			_WriteHostAttributes(target, attributes);
+			_WriteHostAttributes(target, attributes);	// a new file: copied
 			copied++;
 			if (target != host)
 				conflicts.push_back(Leaf(target));
@@ -1029,7 +1049,7 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 	auto rootRecord = records.find("");
 	if (rootRecord != records.end()
 		&& rootRecord->second.attributesHash != HashAttributes(rootAttributes))
-		_WriteHostAttributes(fFolder, rootAttributes);
+		writeAttributes(fFolder, rootAttributes);
 
 	// the copies made, for the user: "changed on both sides, BeOS's
 	// version kept as "a (BeBox)" and 2 more; ..."
@@ -1063,6 +1083,13 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 		}
 		return text + "The volume is kept; the sync is tried again at the "
 			"next power on.";
+	};
+
+	// anything changed on the host (to flush)
+	auto hostChanged = [&]() {
+		return copied > 0 || folders > 0 || deleted > 0
+			|| attributesWritten > 0 || !conflicts.empty()
+			|| !hostCopies.empty() || !setAside.empty();
 	};
 
 	// a file written beside its place: there, or as a copy
@@ -1103,6 +1130,10 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 		// stays (BeOS gets it back at the next power on); the snapshot
 		// takes what went to the folder, so that the next sync does not
 		// take it for a conflict.
+		// what did reach the host is on its disk before the snapshot
+		// says so (else the next sync takes it as there)
+		if (hostChanged())
+			sFlushHost();
 		fRecords.assign(records.begin(), records.end());
 		_SaveSnapshot();
 		error = failedText();
@@ -1156,6 +1187,8 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 		// a file could not be put in place: it is a temporary file still
 		// (the volume is kept, the sync tried again)
 		error = failedText();
+		if (hostChanged())
+			sFlushHost();
 		fRecords.assign(records.begin(), records.end());
 		_SaveSnapshot();
 		return false;
@@ -1164,13 +1197,15 @@ SharedFolder::_Sync(DiskImage& volume, std::string& report,
 	// The volume is deleted next: what came from it, and the deletions,
 	// on the host's disk first (else a host crash could lose BeOS's
 	// changes from both places).
-	if (copied > 0 || deleted > 0)
+	if (hostChanged())
 		sFlushHost();
 
-	if (copied > 0 || deleted > 0 || !conflicts.empty()) {
+	if (copied > 0 || folders > 0 || deleted > 0 || !conflicts.empty()) {
 		report = "Shared folder \"" + Leaf(fFolder) + "\": "
-			+ std::to_string(copied) + " file(s) from BeOS, "
-			+ std::to_string(deleted) + " removed";
+			+ std::to_string(copied) + " file(s)";
+		if (folders > 0)
+			report += " and " + std::to_string(folders) + " folder(s)";
+		report += " from BeOS, " + std::to_string(deleted) + " removed";
 		std::string copies = copiesText();
 		if (!copies.empty())
 			report += "; " + copies;
